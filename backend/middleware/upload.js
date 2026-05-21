@@ -2,15 +2,18 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 
-// Создаём папки для загрузок, если их нет
+const BACKEND_ROOT = path.join(__dirname, '..');
+const UPLOADS_PHOTOS = path.join(BACKEND_ROOT, 'uploads', 'photos');
+const UPLOADS_DOCUMENTS = path.join(BACKEND_ROOT, 'uploads', 'documents');
+
+// Создаём папки для загрузок, если их нет (всегда относительно backend/, не cwd)
 const createFolders = () => {
-    const folders = ['uploads/photos', 'uploads/documents'];
-    folders.forEach(folder => {
+    for (const folder of [UPLOADS_PHOTOS, UPLOADS_DOCUMENTS]) {
         if (!fs.existsSync(folder)) {
             fs.mkdirSync(folder, { recursive: true });
             console.log(`✅ Создана папка: ${folder}`);
         }
-    });
+    }
 };
 createFolders();
 
@@ -18,9 +21,9 @@ createFolders();
 const storage = multer.diskStorage({
     destination: (req, file, cb) => {
         if (file.fieldname === 'photos') {
-            cb(null, 'uploads/photos/');
+            cb(null, UPLOADS_PHOTOS);
         } else if (file.fieldname === 'documents') {
-            cb(null, 'uploads/documents/');
+            cb(null, UPLOADS_DOCUMENTS);
         } else {
             cb(new Error('Неизвестное поле'), false);
         }

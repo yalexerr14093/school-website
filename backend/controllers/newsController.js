@@ -40,24 +40,110 @@ const NEWS_RELATIONS_SQL = `
    WHERE nca.news_id = n.id) AS categories
 `;
 
+function resolveCoverPhotoId(coverIndex, photoIds) {
+    if (!photoIds.length) return null;
+    if (coverIndex !== undefined && coverIndex !== '' && coverIndex !== null) {
+        const idx = Number(coverIndex);
+        if (Number.isInteger(idx) && photoIds[idx]) return photoIds[idx];
+    }
+    return photoIds[0];
+}
+
 function buildExcerpt(text, maxLen = 280) {
     if (!text) return '';
     const t = String(text).trim();
     return t.length <= maxLen ? t : `${t.slice(0, maxLen)}…`;
 }
 
+function isMissingColumnError(err) {
+    return err && err.code === '42703';
+}
+
+async function safeRollback(client) {
+    try {
+        await client.query('ROLLBACK');
+    } catch (_) {
+        /* транзакция уже завершена */
+    }
+}
+
+async function insertPhotoFile(client, { newsId, file, userId }) {
+    const filepath = relativeUploadPath(file);
+    try {
+        const result = await client.query(
+            `INSERT INTO files (news_id, filename, filepath, mimetype, file_type, is_cover, uploaded_by)
+             VALUES ($1, $2, $3, $4, 'photo', $5, $6) RETURNING id`,
+            [newsId, file.filename, filepath, file.mimetype, false, userId || null]
+        );
+        return result.rows[0].id;
+    } catch (err) {
+        if (!isMissingColumnError(err)) throw err;
+        const result = await client.query(
+            `INSERT INTO files (news_id, filename, filepath, mimetype, file_type, is_cover)
+             VALUES ($1, $2, $3, $4, 'photo', $5) RETURNING id`,
+            [newsId, file.filename, filepath, file.mimetype, false]
+        );
+        return result.rows[0].id;
+    }
+}
+
+async function insertDocumentFile(client, { newsId, file, userId }) {
+    const filepath = relativeUploadPath(file);
+    try {
+        await client.query(
+            `INSERT INTO files (news_id, filename, filepath, mimetype, file_type, uploaded_by)
+             VALUES ($1, $2, $3, $4, 'document', $5)`,
+            [newsId, file.filename, filepath, file.mimetype, userId || null]
+        );
+    } catch (err) {
+        if (!isMissingColumnError(err)) throw err;
+        await client.query(
+            `INSERT INTO files (news_id, filename, filepath, mimetype, file_type)
+             VALUES ($1, $2, $3, $4, 'document')`,
+            [newsId, file.filename, filepath, file.mimetype]
+        );
+    }
+}
+
+async function updateNewsRecord(client, { title, content, st, excerpt, id }) {
+    try {
+        return await client.query(
+            `UPDATE news
+             SET title = $1,
+                 content = $2,
+                 status = $3,
+                 excerpt = $4,
+                 updated_at = CURRENT_TIMESTAMP,
+                 published_at = CASE
+                     WHEN $3 = 'published' THEN COALESCE(published_at, CURRENT_TIMESTAMP)
+                     ELSE published_at
+                 END
+             WHERE id = $5`,
+            [title, content, st, excerpt, id]
+        );
+    } catch (err) {
+        if (!isMissingColumnError(err)) throw err;
+        return await client.query(
+            `UPDATE news
+             SET title = $1, content = $2, status = $3, updated_at = CURRENT_TIMESTAMP
+             WHERE id = $4`,
+            [title, content, st, id]
+        );
+    }
+}
+
 async function insertAudit(client, { userId, action, entityType, entityId, payload, req }) {
     try {
         await client.query(
             `INSERT INTO audit_log (user_id, action, entity_type, entity_id, payload, ip_address, user_agent)
-             VALUES ($1, $2, $3, $4, $5::jsonb, CAST(NULLIF($6, '') AS INET), $7)`,
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6::inet, $7)`,
             [
                 userId || null,
                 action,
                 entityType,
                 entityId ?? null,
                 payload ? JSON.stringify(payload) : null,
-                req?.ip || req?.connection?.remoteAddress || '',
+                null,
                 req?.get?.('user-agent') || null,
             ]
         );
@@ -67,13 +153,17 @@ async function insertAudit(client, { userId, action, entityType, entityId, paylo
 }
 
 async function assignDefaultNewsCategory(client, newsId) {
-    const cat = await client.query(`SELECT id FROM news_categories WHERE slug = 'general' LIMIT 1`);
-    if (cat.rows[0]) {
-        await client.query(
-            `INSERT INTO news_category_assignments (news_id, category_id) VALUES ($1, $2)
-             ON CONFLICT (news_id, category_id) DO NOTHING`,
-            [newsId, cat.rows[0].id]
-        );
+    try {
+        const cat = await client.query(`SELECT id FROM news_categories WHERE slug = 'general' LIMIT 1`);
+        if (cat.rows[0]) {
+            await client.query(
+                `INSERT INTO news_category_assignments (news_id, category_id) VALUES ($1, $2)
+                 ON CONFLICT (news_id, category_id) DO NOTHING`,
+                [newsId, cat.rows[0].id]
+            );
+        }
+    } catch (e) {
+        console.warn('news_category_assignments skipped:', e.message);
     }
 }
 
@@ -186,45 +276,21 @@ const createNews = async (req, res) => {
 
         const photoIds = [];
 
-        if (req.files) {
-            if (req.files.photos) {
-                for (const file of req.files.photos) {
-                    const result = await client.query(
-                        `INSERT INTO files (news_id, filename, filepath, mimetype, file_type, is_cover, uploaded_by)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-                        [
-                            newsId,
-                            file.filename,
-                            relativeUploadPath(file),
-                            file.mimetype,
-                            'photo',
-                            false,
-                            userId || null,
-                        ]
-                    );
-                    photoIds.push(result.rows[0].id);
-                }
+        if (req.files?.photos) {
+            for (const file of req.files.photos) {
+                const fileId = await insertPhotoFile(client, { newsId, file, userId });
+                photoIds.push(fileId);
             }
-            if (req.files.documents) {
-                for (const file of req.files.documents) {
-                    await client.query(
-                        `INSERT INTO files (news_id, filename, filepath, mimetype, file_type, uploaded_by)
-                         VALUES ($1, $2, $3, $4, $5, $6)`,
-                        [
-                            newsId,
-                            file.filename,
-                            relativeUploadPath(file),
-                            file.mimetype,
-                            'document',
-                            userId || null,
-                        ]
-                    );
-                }
+        }
+        if (req.files?.documents) {
+            for (const file of req.files.documents) {
+                await insertDocumentFile(client, { newsId, file, userId });
             }
         }
 
-        if (coverIndex !== undefined && photoIds[coverIndex]) {
-            await client.query(`UPDATE files SET is_cover = true WHERE id = $1`, [photoIds[coverIndex]]);
+        const coverPhotoId = resolveCoverPhotoId(coverIndex, photoIds);
+        if (coverPhotoId) {
+            await client.query(`UPDATE files SET is_cover = true WHERE id = $1`, [coverPhotoId]);
         }
 
         await insertAudit(client, {
@@ -249,9 +315,12 @@ const createNews = async (req, res) => {
 
         res.status(201).json(result.rows[0]);
     } catch (error) {
-        await client.query('ROLLBACK');
-        console.error(error);
-        res.status(500).json({ message: 'Ошибка при создании новости' });
+        await safeRollback(client);
+        console.error('createNews:', error);
+        res.status(500).json({
+            message: 'Ошибка при создании новости',
+            detail: error.message,
+        });
     } finally {
         client.release();
     }
@@ -278,62 +347,32 @@ const updateNews = async (req, res) => {
             st = cur.rows[0].status;
         }
 
-        const upd = await client.query(
-            `UPDATE news
-             SET title = $1,
-                 content = $2,
-                 status = $3,
-                 excerpt = $4,
-                 updated_at = CURRENT_TIMESTAMP,
-                 published_at = CASE
-                     WHEN $3 = 'published' THEN COALESCE(published_at, CURRENT_TIMESTAMP)
-                     ELSE published_at
-                 END
-             WHERE id = $5`,
-            [title, content, st, excerpt, id]
-        );
+        const upd = await updateNewsRecord(client, { title, content, st, excerpt, id });
 
         if (upd.rowCount === 0) {
             await client.query('ROLLBACK');
             return res.status(404).json({ message: 'Новость не найдена' });
         }
 
-        await client.query(`UPDATE files SET is_cover = false WHERE news_id = $1`, [id]);
-
         const photoIds = [];
+        const newPhotos = req.files?.photos || [];
 
-        if (req.files) {
-            if (req.files.photos) {
-                for (const file of req.files.photos) {
-                    const result = await client.query(
-                        `INSERT INTO files (news_id, filename, filepath, mimetype, file_type, is_cover, uploaded_by)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-                        [
-                            id,
-                            file.filename,
-                            relativeUploadPath(file),
-                            file.mimetype,
-                            'photo',
-                            false,
-                            userId || null,
-                        ]
-                    );
-                    photoIds.push(result.rows[0].id);
-                }
+        if (newPhotos.length > 0) {
+            await client.query(`UPDATE files SET is_cover = false WHERE news_id = $1`, [id]);
+            for (const file of newPhotos) {
+                const fileId = await insertPhotoFile(client, { newsId: id, file, userId });
+                photoIds.push(fileId);
             }
-            if (req.files.documents) {
-                for (const file of req.files.documents) {
-                    await client.query(
-                        `INSERT INTO files (news_id, filename, filepath, mimetype, file_type, uploaded_by)
-                         VALUES ($1, $2, $3, $4, $5, $6)`,
-                        [id, file.filename, relativeUploadPath(file), file.mimetype, 'document', userId || null]
-                    );
-                }
+            const coverPhotoId = resolveCoverPhotoId(coverIndex, photoIds);
+            if (coverPhotoId) {
+                await client.query(`UPDATE files SET is_cover = true WHERE id = $1`, [coverPhotoId]);
             }
         }
 
-        if (coverIndex !== undefined && photoIds[coverIndex]) {
-            await client.query(`UPDATE files SET is_cover = true WHERE id = $1`, [photoIds[coverIndex]]);
+        if (req.files?.documents) {
+            for (const file of req.files.documents) {
+                await insertDocumentFile(client, { newsId: id, file, userId });
+            }
         }
 
         await insertAudit(client, {
@@ -358,9 +397,12 @@ const updateNews = async (req, res) => {
 
         res.json(result.rows[0]);
     } catch (error) {
-        await client.query('ROLLBACK');
-        console.error(error);
-        res.status(500).json({ message: 'Ошибка при обновлении новости' });
+        await safeRollback(client);
+        console.error('updateNews:', error);
+        res.status(500).json({
+            message: 'Ошибка при обновлении новости',
+            detail: error.message,
+        });
     } finally {
         client.release();
     }

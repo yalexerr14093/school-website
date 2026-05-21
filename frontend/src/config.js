@@ -13,6 +13,6 @@ export const API_BASE = `${API_ORIGIN}/api`;
 export function getAssetUrl(filepath) {
     if (!filepath) return null;
     if (filepath.startsWith('http://') || filepath.startsWith('https://')) return filepath;
-    const normalized = filepath.replace(/^\//, '');
+    const normalized = String(filepath).replace(/\\/g, '/').replace(/^\//, '');
     return `${API_ORIGIN}/${normalized}`;
 }

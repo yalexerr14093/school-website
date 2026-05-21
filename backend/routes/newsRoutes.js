@@ -15,10 +15,29 @@ const validateNewsBody = (req, res, next) => {
     next();
 };
 
+const trimField = (value) => (typeof value === 'string' ? value.trim() : value);
+
 const newsBodyValidators = [
-    body('title').trim().notEmpty().withMessage('Заголовок обязателен'),
-    body('content').trim().notEmpty().withMessage('Текст новости обязателен')
+    body('title').customSanitizer(trimField).notEmpty().withMessage('Заголовок обязателен'),
+    body('content').customSanitizer(trimField).notEmpty().withMessage('Текст новости обязателен'),
 ];
+
+const uploadNewsFiles = upload.fields([
+    { name: 'photos', maxCount: 10 },
+    { name: 'documents', maxCount: 2 },
+]);
+
+const handleNewsUpload = (req, res, next) => {
+    uploadNewsFiles(req, res, (err) => {
+        if (!err) return next();
+        console.error('upload error:', err);
+        const message =
+            err.code === 'LIMIT_FILE_SIZE'
+                ? 'Файл слишком большой (максимум 10 МБ)'
+                : err.message || 'Ошибка загрузки файла';
+        return res.status(400).json({ message });
+    });
+};
 
 // Публичный список
 router.get('/published', newsController.getPublishedNews);
@@ -29,10 +48,7 @@ router.get('/admin/item/:id', verifyToken, newsController.getNewsByIdAdmin);
 
 router.post('/admin/create',
     verifyToken,
-    upload.fields([
-        { name: 'photos', maxCount: 10 },
-        { name: 'documents', maxCount: 2 }
-    ]),
+    handleNewsUpload,
     ...newsBodyValidators,
     validateNewsBody,
     newsController.createNews
@@ -40,10 +56,7 @@ router.post('/admin/create',
 
 router.put('/admin/update/:id',
     verifyToken,
-    upload.fields([
-        { name: 'photos', maxCount: 10 },
-        { name: 'documents', maxCount: 2 }
-    ]),
+    handleNewsUpload,
     ...newsBodyValidators,
     validateNewsBody,
     newsController.updateNews

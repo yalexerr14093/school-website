@@ -1,8 +1,8 @@
 /**
- * Удаляет все новости и прикреплённые файлы, затем добавляет 5 демонстрационных новостей (только текст).
- * Изображения можно добавить вручную через админ-панель.
+ * Удаляет все новости и прикреплённые файлы, затем добавляет 5 демонстрационных новостей с обложками.
  *
- * Ожидается схема после `npm run db:migrate-professional` (author_id, slug, excerpt, категории).
+ * Ожидается схема после `npm run db:migrate-professional`.
+ * Фото копируются из frontend/src/assets в backend/uploads/photos.
  *
  * Запуск из папки backend: npm run seed
  */
@@ -12,6 +12,24 @@ const pool = require('./config/database');
 
 const UPLOADS_PHOTOS = path.join(__dirname, 'uploads', 'photos');
 const UPLOADS_DOCS = path.join(__dirname, 'uploads', 'documents');
+const ASSETS_DIR = path.join(__dirname, '..', 'frontend', 'src', 'assets');
+
+const MIME_BY_EXT = {
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.jfif': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+};
+
+/** По одному изображению на каждую демо-новость */
+const SEED_COVER_FILES = [
+    'school.jfif',
+    'main.jpg',
+    'teacher1.jpg',
+    'teacher2.jpg',
+    'teacher3.jpg',
+];
 
 const NEWS_ITEMS = [
     {
@@ -88,6 +106,31 @@ async function removeAllNewsAndFiles(client) {
     await client.query('DELETE FROM news');
 }
 
+async function attachCoverPhoto(client, newsId, itemIndex, authorId) {
+    const assetName = SEED_COVER_FILES[itemIndex % SEED_COVER_FILES.length];
+    const srcPath = path.join(ASSETS_DIR, assetName);
+    try {
+        await fsp.access(srcPath);
+    } catch {
+        console.warn(`  ⚠ Фото не найдено: ${srcPath}`);
+        return;
+    }
+
+    const ext = path.extname(assetName).toLowerCase();
+    const filename = `seed-news-${newsId}${ext}`;
+    const destPath = path.join(UPLOADS_PHOTOS, filename);
+    await fsp.copyFile(srcPath, destPath);
+
+    const filepath = path.posix.join('uploads', 'photos', filename);
+    const mimetype = MIME_BY_EXT[ext] || 'image/jpeg';
+
+    await client.query(
+        `INSERT INTO files (news_id, filename, filepath, mimetype, file_type, is_cover, uploaded_by)
+         VALUES ($1, $2, $3, $4, 'photo', true, $5)`,
+        [newsId, filename, filepath, mimetype, authorId]
+    );
+}
+
 async function seedDatabase() {
     const client = await pool.connect();
     try {
@@ -111,7 +154,8 @@ async function seedDatabase() {
 
         const now = Date.now();
         let slugCounter = 0;
-        for (const item of NEWS_ITEMS) {
+        for (let i = 0; i < NEWS_ITEMS.length; i += 1) {
+            const item = NEWS_ITEMS[i];
             const createdAt = new Date(now - item.daysAgo * 24 * 60 * 60 * 1000);
             const excerpt = buildExcerpt(item.content);
             slugCounter += 1;
@@ -134,12 +178,13 @@ async function seedDatabase() {
                 );
             }
 
+            await attachCoverPhoto(client, newsId, i, authorId);
             console.log(`✓ ${item.title.slice(0, 60)}…`);
         }
 
         await client.query('COMMIT');
         console.log(
-            `\nГотово: добавлено ${NEWS_ITEMS.length} новостей без вложений. Фото можно добавить в админке.`
+            `\nГотово: ${NEWS_ITEMS.length} новостей с обложками. Статика: http://localhost:5000/uploads/photos/`
         );
     } catch (error) {
         await client.query('ROLLBACK');

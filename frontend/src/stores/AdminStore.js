@@ -50,8 +50,10 @@ class AdminStore {
             });
             return true;
         } catch (error) {
+            const data = error.response?.data;
             runInAction(() => {
-                this.error = error.response?.data?.message || 'Ошибка при создании новости';
+                this.error =
+                    data?.detail || data?.message || 'Ошибка при создании новости';
             });
             return false;
         } finally {
@@ -74,8 +76,10 @@ class AdminStore {
             });
             return true;
         } catch (error) {
+            const data = error.response?.data;
             runInAction(() => {
-                this.error = error.response?.data?.message || 'Ошибка при обновлении новости';
+                this.error =
+                    data?.detail || data?.message || 'Ошибка при обновлении новости';
             });
             return false;
         } finally {

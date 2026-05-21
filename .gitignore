@@ -1,0 +1,9 @@
+node_modules/
+backend/.env
+frontend/.env
+frontend/.env.local
+backend/uploads/
+frontend/dist/
+.DS_Store
+*.log
+project_code.txt
