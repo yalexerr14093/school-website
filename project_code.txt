@@ -1,0 +1,3273 @@
+
+
+============================================================
+ФАЙЛ: .\backend\createAdmin.js
+============================================================
+
+const bcrypt = require('bcryptjs');
+const { Pool } = require('pg');
+require('dotenv').config();
+
+const pool = new Pool({
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD,
+    host: process.env.DB_HOST,
+    port: process.env.DB_PORT,
+    database: process.env.DB_NAME
+});
+
+async function createAdmin() {
+    try {
+        const username = 'admin';
+        const password = 'admin123';
+        const salt = await bcrypt.genSalt(10);
+        const hash = await bcrypt.hash(password, salt);
+        
+        // Удалим старого admin, если есть
+        await pool.query('DELETE FROM users WHERE username = $1', [username]);
+        
+        // Вставим нового
+        await pool.query(
+            'INSERT INTO users (username, password_hash) VALUES ($1, $2)',
+            [username, hash]
+        );
+        
+        console.log('Admin created successfully with hash:', hash);
+    } catch (err) {
+        console.error(err);
+    } finally {
+        await pool.end();
+    }
+}
+
+createAdmin();
+
+============================================================
+ФАЙЛ: .\backend\seed.js
+============================================================
+
+const pool = require('./config/database');
+const fs = require('fs').promises;
+const path = require('path');
+
+const seedDatabase = async () => {
+    try {
+        // Создаем папки для загрузок, если их нет
+        await fs.mkdir('uploads/photos', { recursive: true });
+        await fs.mkdir('uploads/documents', { recursive: true });
+        
+        // Очищаем таблицы
+        await pool.query('DELETE FROM files');
+        await pool.query('DELETE FROM news');
+        
+        // Создаем тестовые новости
+        const news1 = await pool.query(
+            `INSERT INTO news (title, content, status, created_at) 
+             VALUES ($1, $2, $3, $4) RETURNING id`,
+            [
+                'День открытых дверей в школе',
+                'Приглашаем всех родителей на день открытых дверей! В программе: экскурсия по школе, встречи с учителями, мастер-классы для детей.',
+                'published',
+                new Date()
+            ]
+        );
+        
+        const news2 = await pool.query(
+            `INSERT INTO news (title, content, status, created_at) 
+             VALUES ($1, $2, $3, $4) RETURNING id`,
+            [
+                'Результаты олимпиады по математике',
+                'Подведены итоги школьной олимпиады по математике. Поздравляем победителей!',
+                'published',
+                new Date(Date.now() - 2 * 24 * 60 * 60 * 1000) // 2 дня назад
+            ]
+        );
+        
+        const news3 = await pool.query(
+            `INSERT INTO news (title, content, status, created_at) 
+             VALUES ($1, $2, $3, $4) RETURNING id`,
+            [
+                'Черновик: План мероприятий на следующую неделю',
+                'Это черновик новости, который еще не опубликован...',
+                'draft',
+                new Date(Date.now() - 1 * 24 * 60 * 60 * 1000) // 1 день назад
+            ]
+        );
+        
+        console.log('Тестовые данные успешно добавлены!');
+        console.log('Добавлено новостей:', 3);
+        
+    } catch (error) {
+        console.error('Ошибка при добавлении тестовых данных:', error);
+    } finally {
+        await pool.end();
+    }
+};
+
+seedDatabase();
+
+============================================================
+ФАЙЛ: .\backend\server.js
+============================================================
+
+const express = require('express');
+const cors = require('cors');
+const path = require('path');
+require('dotenv').config();
+
+const app = express();
+
+// Middleware для логирования Content-Type (для отладки)
+app.use((req, res, next) => {
+    console.log(`${req.method} ${req.url} - Content-Type: ${req.headers['content-type']}`);
+    next();
+});
+
+// Важно: порядок middleware!
+// Сначала cors, потом multer будет обрабатывать multipart, потом json для остальных
+app.use(cors());
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+// Статическая папка для загруженных файлов
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+
+// Базовый роут для проверки
+app.get('/api/health', (req, res) => {
+    res.json({ status: 'OK', message: 'Server is running' });
+});
+
+// Подключаем роуты
+const authRoutes = require('./routes/authRoutes');
+const newsRoutes = require('./routes/newsRoutes');
+
+app.use('/api/auth', authRoutes);
+app.use('/api/news', newsRoutes);
+
+// Глобальный обработчик ошибок (должен быть в конце)
+app.use((err, req, res, next) => {
+    console.error('❌ Global error:', err);
+    res.status(500).json({ message: err.message });
+});
+
+const PORT = process.env.PORT || 5000;
+app.listen(PORT, () => {
+    console.log(`✅ Server is running on port ${PORT}`);
+});
+
+============================================================
+ФАЙЛ: .\backend\config\database.js
+============================================================
+
+const { Pool } = require('pg');
+require('dotenv').config();
+
+const pool = new Pool({
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD,
+    host: process.env.DB_HOST,
+    port: process.env.DB_PORT,
+    database: process.env.DB_NAME
+});
+
+module.exports = pool;
+
+============================================================
+ФАЙЛ: .\backend\controllers\authController.js
+============================================================
+
+const bcrypt = require('bcryptjs');
+const pool = require('../config/database');
+const { generateToken, generateRefreshToken } = require('../middleware/auth');
+
+const login = async (req, res) => {
+    try {
+        const { username, password, rememberMe } = req.body;
+
+        // Ищем пользователя в базе
+        const result = await pool.query(
+            'SELECT * FROM users WHERE username = $1',
+            [username]
+        );
+
+        const user = result.rows[0];
+        
+        if (!user) {
+            return res.status(401).json({ message: 'Неверный логин или пароль' });
+        }
+
+        // Проверяем пароль
+        const validPassword = await bcrypt.compare(password, user.password_hash);
+        
+        if (!validPassword) {
+            return res.status(401).json({ message: 'Неверный логин или пароль' });
+        }
+
+        // Генерируем токены
+        const token = generateToken(user.id);
+        const refreshToken = rememberMe ? generateRefreshToken(user.id) : null;
+
+        res.json({
+            token,
+            refreshToken,
+            user: {
+                id: user.id,
+                username: user.username
+            }
+        });
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ message: 'Ошибка сервера' });
+    }
+};
+
+const refresh = async (req, res) => {
+    try {
+        const { refreshToken } = req.body;
+
+        if (!refreshToken) {
+            return res.status(401).json({ message: 'Токен не предоставлен' });
+        }
+
+        // Верифицируем refresh token
+        const decoded = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET);
+        
+        // Проверяем, что пользователь все еще существует
+        const result = await pool.query(
+            'SELECT * FROM users WHERE id = $1',
+            [decoded.id]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(401).json({ message: 'Пользователь не найден' });
+        }
+
+        // Генерируем новый токен
+        const newToken = generateToken(decoded.id);
+
+        res.json({ token: newToken });
+    } catch (error) {
+        res.status(401).json({ message: 'Недействительный refresh токен' });
+    }
+};
+
+module.exports = {
+    login,
+    refresh
+};
+
+============================================================
+ФАЙЛ: .\backend\controllers\newsController.js
+============================================================
+
+const pool = require('../config/database');
+const fs = require('fs').promises;
+
+// Получить все опубликованные новости (для публичной части)
+const getPublishedNews = async (req, res) => {
+    try {
+        const result = await pool.query(`
+            SELECT n.*, 
+                   COALESCE(
+                       json_agg(
+                           DISTINCT jsonb_build_object(
+                               'id', f.id,
+                               'filename', f.filename,
+                               'filepath', f.filepath,
+                               'mimetype', f.mimetype,
+                               'file_type', f.file_type,
+                               'is_cover', f.is_cover
+                           )
+                       ) FILTER (WHERE f.id IS NOT NULL), 
+                       '[]'::json
+                   ) as files
+            FROM news n
+            LEFT JOIN files f ON n.id = f.news_id
+            WHERE n.status = 'published'
+            GROUP BY n.id
+            ORDER BY n.created_at DESC
+        `);
+        
+        res.json(result.rows);
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ message: 'Ошибка при получении новостей' });
+    }
+};
+
+// Получить одну новость по ID
+const getNewsById = async (req, res) => {
+    try {
+        const { id } = req.params;
+        
+        const result = await pool.query(`
+            SELECT n.*, 
+                   COALESCE(
+                       json_agg(
+                           DISTINCT jsonb_build_object(
+                               'id', f.id,
+                               'filename', f.filename,
+                               'filepath', f.filepath,
+                               'mimetype', f.mimetype,
+                               'file_type', f.file_type,
+                               'is_cover', f.is_cover
+                           )
+                       ) FILTER (WHERE f.id IS NOT NULL), 
+                       '[]'::json
+                   ) as files
+            FROM news n
+            LEFT JOIN files f ON n.id = f.news_id
+            WHERE n.id = $1
+            GROUP BY n.id
+        `, [id]);
+        
+        if (result.rows.length === 0) {
+            return res.status(404).json({ message: 'Новость не найдена' });
+        }
+        
+        res.json(result.rows[0]);
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ message: 'Ошибка при получении новости' });
+    }
+};
+
+// Получить все новости (для админки, включая черновики)
+const getAllNews = async (req, res) => {
+    try {
+        const result = await pool.query(`
+            SELECT n.*, 
+                   COALESCE(
+                       json_agg(
+                           DISTINCT jsonb_build_object(
+                               'id', f.id,
+                               'filename', f.filename,
+                               'filepath', f.filepath,
+                               'mimetype', f.mimetype,
+                               'file_type', f.file_type,
+                               'is_cover', f.is_cover
+                           )
+                       ) FILTER (WHERE f.id IS NOT NULL), 
+                       '[]'::json
+                   ) as files
+            FROM news n
+            LEFT JOIN files f ON n.id = f.news_id
+            GROUP BY n.id
+            ORDER BY n.created_at DESC
+        `);
+        
+        res.json(result.rows);
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ message: 'Ошибка при получении новостей' });
+    }
+};
+
+// Создать новость
+const createNews = async (req, res) => {
+    const client = await pool.connect();
+    
+    try {
+        await client.query('BEGIN');
+        
+        const { title, content, status, coverIndex } = req.body; // coverIndex – индекс выбранного фото
+        
+        // Вставляем новость
+        const newsResult = await client.query(
+            'INSERT INTO news (title, content, status) VALUES ($1, $2, $3) RETURNING *',
+            [title, content, status || 'draft']
+        );
+        
+        const news = newsResult.rows[0];
+        
+        // Массив для хранения ID добавленных фото (чтобы потом пометить обложку)
+        const photoIds = [];
+        
+        // Если есть файлы, сохраняем их
+        if (req.files) {
+            // Фотографии
+            if (req.files.photos) {
+                for (const file of req.files.photos) {
+                    const result = await client.query(
+                        'INSERT INTO files (news_id, filename, filepath, mimetype, file_type, is_cover) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id',
+                        [news.id, file.filename, file.path, file.mimetype, 'photo', false]
+                    );
+                    photoIds.push(result.rows[0].id);
+                }
+            }
+            // Документы
+            if (req.files.documents) {
+                for (const file of req.files.documents) {
+                    await client.query(
+                        'INSERT INTO files (news_id, filename, filepath, mimetype, file_type) VALUES ($1, $2, $3, $4, $5)',
+                        [news.id, file.filename, file.path, file.mimetype, 'document']
+                    );
+                }
+            }
+        }
+        
+        // Если передан coverIndex и есть фото, помечаем выбранное как обложку
+        if (coverIndex !== undefined && photoIds[coverIndex]) {
+            await client.query(
+                'UPDATE files SET is_cover = true WHERE id = $1',
+                [photoIds[coverIndex]]
+            );
+        }
+        
+        await client.query('COMMIT');
+        
+        // Получаем созданную новость с файлами
+        const result = await pool.query(`
+            SELECT n.*, 
+                   COALESCE(
+                       json_agg(
+                           DISTINCT jsonb_build_object(
+                               'id', f.id,
+                               'filename', f.filename,
+                               'filepath', f.filepath,
+                               'mimetype', f.mimetype,
+                               'file_type', f.file_type,
+                               'is_cover', f.is_cover
+                           )
+                       ) FILTER (WHERE f.id IS NOT NULL), 
+                       '[]'::json
+                   ) as files
+            FROM news n
+            LEFT JOIN files f ON n.id = f.news_id
+            WHERE n.id = $1
+            GROUP BY n.id
+        `, [news.id]);
+        
+        res.status(201).json(result.rows[0]);
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error(error);
+        res.status(500).json({ message: 'Ошибка при создании новости' });
+    } finally {
+        client.release();
+    }
+};
+
+// Обновить новость
+const updateNews = async (req, res) => {
+    const client = await pool.connect();
+    
+    try {
+        await client.query('BEGIN');
+        
+        const { id } = req.params;
+        const { title, content, status, coverIndex } = req.body;
+        
+        // Обновляем новость
+        await client.query(
+            'UPDATE news SET title = $1, content = $2, status = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4',
+            [title, content, status, id]
+        );
+        
+        // Сбрасываем обложку у всех существующих фото этой новости (чтобы новая обложка была единственной)
+        await client.query('UPDATE files SET is_cover = false WHERE news_id = $1', [id]);
+        
+        const photoIds = [];
+        
+        // Если есть новые файлы, добавляем их
+        if (req.files) {
+            if (req.files.photos) {
+                for (const file of req.files.photos) {
+                    const result = await client.query(
+                        'INSERT INTO files (news_id, filename, filepath, mimetype, file_type, is_cover) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id',
+                        [id, file.filename, file.path, file.mimetype, 'photo', false]
+                    );
+                    photoIds.push(result.rows[0].id);
+                }
+            }
+            if (req.files.documents) {
+                for (const file of req.files.documents) {
+                    await client.query(
+                        'INSERT INTO files (news_id, filename, filepath, mimetype, file_type) VALUES ($1, $2, $3, $4, $5)',
+                        [id, file.filename, file.path, file.mimetype, 'document']
+                    );
+                }
+            }
+        }
+        
+        // Если передан coverIndex и есть новые фото, помечаем выбранное как обложку
+        if (coverIndex !== undefined && photoIds[coverIndex]) {
+            await client.query(
+                'UPDATE files SET is_cover = true WHERE id = $1',
+                [photoIds[coverIndex]]
+            );
+        }
+        
+        await client.query('COMMIT');
+        
+        // Получаем обновленную новость
+        const result = await pool.query(`
+            SELECT n.*, 
+                   COALESCE(
+                       json_agg(
+                           DISTINCT jsonb_build_object(
+                               'id', f.id,
+                               'filename', f.filename,
+                               'filepath', f.filepath,
+                               'mimetype', f.mimetype,
+                               'file_type', f.file_type,
+                               'is_cover', f.is_cover
+                           )
+                       ) FILTER (WHERE f.id IS NOT NULL), 
+                       '[]'::json
+                   ) as files
+            FROM news n
+            LEFT JOIN files f ON n.id = f.news_id
+            WHERE n.id = $1
+            GROUP BY n.id
+        `, [id]);
+        
+        res.json(result.rows[0]);
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error(error);
+        res.status(500).json({ message: 'Ошибка при обновлении новости' });
+    } finally {
+        client.release();
+    }
+};
+
+// Удалить новость
+const deleteNews = async (req, res) => {
+    const client = await pool.connect();
+    
+    try {
+        await client.query('BEGIN');
+        
+        const { id } = req.params;
+        
+        // Получаем информацию о файлах перед удалением
+        const filesResult = await client.query(
+            'SELECT filepath FROM files WHERE news_id = $1',
+            [id]
+        );
+        
+        // Удаляем физические файлы
+        for (const file of filesResult.rows) {
+            try {
+                await fs.unlink(file.filepath);
+            } catch (err) {
+                console.error('Ошибка при удалении файла:', err);
+                // Продолжаем удаление, даже если файл не найден
+            }
+        }
+        
+        // Удаляем новость (файлы из БД удалятся каскадно)
+        await client.query('DELETE FROM news WHERE id = $1', [id]);
+        
+        await client.query('COMMIT');
+        
+        res.json({ message: 'Новость успешно удалена' });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error(error);
+        res.status(500).json({ message: 'Ошибка при удалении новости' });
+    } finally {
+        client.release();
+    }
+};
+
+// Удалить конкретный файл
+const deleteFile = async (req, res) => {
+    const client = await pool.connect();
+    
+    try {
+        await client.query('BEGIN');
+        
+        const { id } = req.params;
+        
+        // Получаем информацию о файле
+        const fileResult = await client.query(
+            'SELECT filepath FROM files WHERE id = $1',
+            [id]
+        );
+        
+        if (fileResult.rows.length === 0) {
+            return res.status(404).json({ message: 'Файл не найден' });
+        }
+        
+        // Удаляем физический файл
+        try {
+            await fs.unlink(fileResult.rows[0].filepath);
+        } catch (err) {
+            console.error('Ошибка при удалении файла:', err);
+            // Продолжаем, даже если файл не найден
+        }
+        
+        // Удаляем запись из БД
+        await client.query('DELETE FROM files WHERE id = $1', [id]);
+        
+        await client.query('COMMIT');
+        
+        res.json({ message: 'Файл успешно удален' });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        console.error(error);
+        res.status(500).json({ message: 'Ошибка при удалении файла' });
+    } finally {
+        client.release();
+    }
+};
+
+module.exports = {
+    getPublishedNews,
+    getNewsById,
+    getAllNews,
+    createNews,
+    updateNews,
+    deleteNews,
+    deleteFile
+};
+
+============================================================
+ФАЙЛ: .\backend\middleware\auth.js
+============================================================
+
+const jwt = require('jsonwebtoken');
+require('dotenv').config();
+
+const generateToken = (userId) => {
+    return jwt.sign(
+        { id: userId }, 
+        process.env.JWT_SECRET, 
+        { expiresIn: '15m' } // Короткий срок для основного токена
+    );
+};
+
+const generateRefreshToken = (userId) => {
+    return jwt.sign(
+        { id: userId }, 
+        process.env.JWT_REFRESH_SECRET, 
+        { expiresIn: '7d' } // Долгий срок для "запомни меня"
+    );
+};
+
+const verifyToken = (req, res, next) => {
+    const token = req.headers['authorization']?.split(' ')[1];
+    
+    if (!token) {
+        return res.status(401).json({ message: 'Токен не предоставлен' });
+    }
+
+    try {
+        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        req.userId = decoded.id;
+        next();
+    } catch (error) {
+        return res.status(401).json({ message: 'Недействительный токен' });
+    }
+};
+
+const verifyRefreshToken = (token) => {
+    try {
+        return jwt.verify(token, process.env.JWT_REFRESH_SECRET);
+    } catch (error) {
+        return null;
+    }
+};
+
+module.exports = {
+    generateToken,
+    generateRefreshToken,
+    verifyToken,
+    verifyRefreshToken
+};
+
+============================================================
+ФАЙЛ: .\backend\middleware\upload.js
+============================================================
+
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
+
+// Создаём папки для загрузок, если их нет
+const createFolders = () => {
+    const folders = ['uploads/photos', 'uploads/documents'];
+    folders.forEach(folder => {
+        if (!fs.existsSync(folder)) {
+            fs.mkdirSync(folder, { recursive: true });
+            console.log(`✅ Создана папка: ${folder}`);
+        }
+    });
+};
+createFolders();
+
+// Настройка хранилища
+const storage = multer.diskStorage({
+    destination: (req, file, cb) => {
+        if (file.fieldname === 'photos') {
+            cb(null, 'uploads/photos/');
+        } else if (file.fieldname === 'documents') {
+            cb(null, 'uploads/documents/');
+        } else {
+            cb(new Error('Неизвестное поле'), false);
+        }
+    },
+    filename: (req, file, cb) => {
+        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+        const ext = path.extname(file.originalname);
+        const prefix = file.fieldname === 'photos' ? 'photo' : 'doc';
+        const filename = prefix + '-' + uniqueSuffix + ext;
+        console.log(`📁 Сохраняем файл: ${filename}`);
+        cb(null, filename);
+    }
+});
+
+// Фильтр файлов
+const fileFilter = (req, file, cb) => {
+    console.log(`🔍 Проверка файла: ${file.fieldname}, ${file.originalname}, ${file.mimetype}`);
+    if (file.fieldname === 'photos') {
+        if (file.mimetype.startsWith('image/')) {
+            cb(null, true);
+        } else {
+            cb(new Error('Только изображения разрешены для фото'), false);
+        }
+    } else if (file.fieldname === 'documents') {
+        const allowedTypes = [
+            'application/pdf',
+            'application/msword',
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        ];
+        if (allowedTypes.includes(file.mimetype)) {
+            cb(null, true);
+        } else {
+            cb(new Error('Только PDF и Word документы разрешены'), false);
+        }
+    } else {
+        cb(new Error('Неизвестное поле'), false);
+    }
+};
+
+// Лимиты размера (10 MB)
+const limits = {
+    fileSize: 10 * 1024 * 1024 // 10 MB
+};
+
+const upload = multer({ storage, fileFilter, limits });
+
+module.exports = upload;
+
+============================================================
+ФАЙЛ: .\backend\routes\authRoutes.js
+============================================================
+
+const express = require('express');
+const router = express.Router();
+const { login, refresh } = require('../controllers/authController');
+
+router.post('/login', login);
+router.post('/refresh', refresh);
+
+module.exports = router;
+
+============================================================
+ФАЙЛ: .\backend\routes\newsRoutes.js
+============================================================
+
+const express = require('express');
+const router = express.Router();
+const { body } = require('express-validator');
+const newsController = require('../controllers/newsController');
+const { verifyToken } = require('../middleware/auth');
+const upload = require('../middleware/upload');
+
+// Публичные роуты
+router.get('/published', newsController.getPublishedNews);
+router.get('/:id', newsController.getNewsById);
+
+// Админские роуты (требуют авторизацию)
+router.get('/admin/all', verifyToken, newsController.getAllNews);
+
+// Создание новости с файлами
+router.post('/admin/create', 
+    verifyToken,
+    upload.fields([
+        { name: 'photos', maxCount: 10 },    // увеличено до 10
+        { name: 'documents', maxCount: 2 }
+    ]),
+    [
+        body('title').notEmpty().withMessage('Заголовок обязателен'),
+        body('content').notEmpty().withMessage('Текст новости обязателен')
+    ],
+    newsController.createNews
+);
+
+// Обновление новости
+router.put('/admin/update/:id',
+    verifyToken,
+    upload.fields([
+        { name: 'photos', maxCount: 10 },    // увеличено до 10
+        { name: 'documents', maxCount: 2 }
+    ]),
+    newsController.updateNews
+);
+
+// Удаление новости
+router.delete('/admin/delete/:id', verifyToken, newsController.deleteNews);
+
+// Удаление файла
+router.delete('/admin/file/:id', verifyToken, newsController.deleteFile);
+
+module.exports = router;
+
+============================================================
+ФАЙЛ: .\frontend\eslint.config.js
+============================================================
+
+import js from '@eslint/js'
+import globals from 'globals'
+import reactHooks from 'eslint-plugin-react-hooks'
+import reactRefresh from 'eslint-plugin-react-refresh'
+import { defineConfig, globalIgnores } from 'eslint/config'
+
+export default defineConfig([
+  globalIgnores(['dist']),
+  {
+    files: ['**/*.{js,jsx}'],
+    extends: [
+      js.configs.recommended,
+      reactHooks.configs.flat.recommended,
+      reactRefresh.configs.vite,
+    ],
+    languageOptions: {
+      ecmaVersion: 2020,
+      globals: globals.browser,
+      parserOptions: {
+        ecmaVersion: 'latest',
+        ecmaFeatures: { jsx: true },
+        sourceType: 'module',
+      },
+    },
+    rules: {
+      'no-unused-vars': ['error', { varsIgnorePattern: '^[A-Z_]' }],
+    },
+  },
+])
+
+
+============================================================
+ФАЙЛ: .\frontend\index.html
+============================================================
+
+<!DOCTYPE html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Школа - Сайт завуча</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+
+============================================================
+ФАЙЛ: .\frontend\vite.config.js
+============================================================
+
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+// https://vite.dev/config/
+export default defineConfig({
+  plugins: [react()],
+})
+
+
+============================================================
+ФАЙЛ: .\frontend\src\App.css
+============================================================
+
+
+
+============================================================
+ФАЙЛ: .\frontend\src\App.jsx
+============================================================
+
+import React from 'react';
+import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
+import { observer } from 'mobx-react-lite';
+import 'bootstrap/dist/css/bootstrap.min.css';
+
+// Layout
+import Layout from './components/layout/Layout';
+
+// Публичные страницы
+import HomePage from './components/public/HomePage';
+import AboutPage from './components/public/AboutPage';
+import TeachersPage from './components/public/TeachersPage';
+import ContactsPage from './components/public/ContactsPage';
+import NewsPage from './components/public/NewsPage';
+import NewsDetailPage from './components/public/NewsDetailPage';
+
+// Админка
+import LoginPage from './components/admin/LoginPage';
+import AdminLayout from './components/admin/AdminLayout';
+import AdminDashboard from './components/admin/AdminDashboard';
+import AdminNewsCreate from './components/admin/AdminNewsCreate';
+import AdminNewsEdit from './components/admin/AdminNewsEdit';
+
+// Store
+import rootStore from './stores';
+
+// Защищенный маршрут для админки
+const ProtectedRoute = ({ children }) => {
+    if (!rootStore.authStore.isAuthenticated) {
+        return <Navigate to="/login" replace />;
+    }
+    return children;
+};
+
+const App = observer(() => {
+    return (
+        <Router>
+            <Routes>
+                {/* Публичные маршруты с общим Layout */}
+                <Route path="/" element={<Layout><HomePage /></Layout>} />
+                <Route path="/about" element={<Layout><AboutPage /></Layout>} />
+                <Route path="/teachers" element={<Layout><TeachersPage /></Layout>} />
+                <Route path="/contacts" element={<Layout><ContactsPage /></Layout>} />
+                <Route path="/news" element={<Layout><NewsPage /></Layout>} />
+                <Route path="/news/:id" element={<Layout><NewsDetailPage /></Layout>} />
+                <Route path="/login" element={<LoginPage />} />
+
+                {/* Админские маршруты */}
+                <Route path="/admin" element={
+                    <ProtectedRoute>
+                        <AdminLayout />
+                    </ProtectedRoute>
+                }>
+                    <Route index element={<AdminDashboard />} />
+                    <Route path="news/create" element={<AdminNewsCreate />} />
+                    <Route path="news/edit/:id" element={<AdminNewsEdit />} />
+                </Route>
+            </Routes>
+        </Router>
+    );
+});
+
+export default App;
+
+============================================================
+ФАЙЛ: .\frontend\src\index.css
+============================================================
+
+:root {
+  --primary-color: #0d6efd;
+  --secondary-color: #6c757d;
+  --success-color: #198754;
+  --light-bg: #f8f9fa;
+  --dark-bg: #212529;
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+  line-height: 1.6;
+  color: #333;
+}
+
+a {
+  text-decoration: none;
+  color: var(--primary-color);
+}
+
+.container {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 0 15px;
+}
+
+/* Стили для админки */
+.admin-layout {
+  display: flex;
+  min-height: 100vh;
+}
+
+.admin-sidebar {
+  width: 250px;
+  background: var(--dark-bg);
+  color: white;
+  padding: 20px;
+}
+
+.admin-content {
+  flex: 1;
+  background: var(--light-bg);
+  padding: 20px;
+}
+
+/* Анимации */
+.fade-enter {
+  opacity: 0;
+}
+
+.fade-enter-active {
+  opacity: 1;
+  transition: opacity 300ms ease-in;
+}
+
+.fade-exit {
+  opacity: 1;
+}
+
+.fade-exit-active {
+  opacity: 0;
+  transition: opacity 300ms ease-in;
+}
+
+============================================================
+ФАЙЛ: .\frontend\src\main.jsx
+============================================================
+
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import App from './App';
+import './index.css';
+import 'bootstrap/dist/css/bootstrap.min.css';
+import 'bootstrap-icons/font/bootstrap-icons.css';
+
+ReactDOM.createRoot(document.getElementById('root')).render(
+    <React.StrictMode>
+        <App />
+    </React.StrictMode>
+);
+
+============================================================
+ФАЙЛ: .\frontend\src\components\admin\AdminDashboard.jsx
+============================================================
+
+import React, { useEffect, useState } from 'react';
+import { Table, Button, Badge, Form, Row, Col, Card } from 'react-bootstrap';
+import { Link, useNavigate } from 'react-router-dom';
+import { observer } from 'mobx-react-lite';
+import rootStore from '../../stores';
+
+const AdminDashboard = observer(() => {
+    const navigate = useNavigate();
+    const { adminStore, authStore } = rootStore;
+    const [filter, setFilter] = useState('all');
+
+    useEffect(() => {
+        // Проверяем авторизацию и токен
+        if (!authStore.isAuthenticated) {
+            navigate('/login');
+            return;
+        }
+        adminStore.fetchAllNews().catch(() => {
+            // Если ошибка 401, интерсептор должен обновить токен, но если не получилось – выйдем
+            if (!authStore.isAuthenticated) {
+                navigate('/login');
+            }
+        });
+    }, []);
+
+    const handleDelete = async (id) => {
+        if (window.confirm('Вы уверены, что хотите удалить эту новость?')) {
+            await adminStore.deleteNews(id);
+        }
+    };
+
+    const handleFilterChange = (e) => {
+        const newFilter = e.target.value;
+        setFilter(newFilter);
+        adminStore.setFilter(newFilter);
+    };
+
+    const formatDate = (dateString) => {
+        return new Date(dateString).toLocaleDateString('ru-RU', {
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit'
+        });
+    };
+
+    const getStatusBadge = (status) => {
+        return status === 'published' 
+            ? <Badge bg="success">Опубликовано</Badge>
+            : <Badge bg="warning">Черновик</Badge>;
+    };
+
+    if (adminStore.isLoading) {
+        return (
+            <div className="text-center py-5">
+                <div className="spinner-border text-primary" role="status">
+                    <span className="visually-hidden">Загрузка...</span>
+                </div>
+            </div>
+        );
+    }
+
+    return (
+        <>
+            <Row className="mb-4">
+                <Col>
+                    <h2>Управление новостями</h2>
+                </Col>
+                <Col xs="auto">
+                    <Button as={Link} to="/admin/news/create" variant="success">
+                        + Создать новость
+                    </Button>
+                </Col>
+            </Row>
+
+            <Row className="mb-3">
+                <Col md={4}>
+                    <Form.Select value={filter} onChange={handleFilterChange}>
+                        <option value="all">Все новости</option>
+                        <option value="published">Опубликованные</option>
+                        <option value="draft">Черновики</option>
+                    </Form.Select>
+                </Col>
+                <Col md={8}>
+                    <p className="text-muted text-end">
+                        Всего новостей: {adminStore.filteredNews.length}
+                    </p>
+                </Col>
+            </Row>
+
+            {adminStore.error && (
+                <div className="alert alert-danger">{adminStore.error}</div>
+            )}
+
+            <Card>
+                <Card.Body>
+                    <Table hover responsive>
+                        <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>Заголовок</th>
+                                <th>Статус</th>
+                                <th>Файлы</th>
+                                <th>Дата создания</th>
+                                <th>Действия</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {adminStore.filteredNews.map(news => (
+                                <tr key={news.id}>
+                                    <td>{news.id}</td>
+                                    <td>
+                                        <Link to={`/news/${news.id}`} target="_blank">
+                                            {news.title.substring(0, 50)}...
+                                        </Link>
+                                    </td>
+                                    <td>{getStatusBadge(news.status)}</td>
+                                    <td>
+                                        {news.files?.length > 0 ? (
+                                            <Badge bg="info">
+                                                {news.files.filter(f => f.file_type === 'photo').length} фото, {' '}
+                                                {news.files.filter(f => f.file_type === 'document').length} док.
+                                            </Badge>
+                                        ) : 'Нет'}
+                                    </td>
+                                    <td>{formatDate(news.created_at)}</td>
+                                    <td>
+                                        <Button
+                                            as={Link}
+                                            to={`/admin/news/edit/${news.id}`}
+                                            variant="primary"
+                                            size="sm"
+                                            className="me-2"
+                                        >
+                                            <i className="bi bi-pencil"></i>
+                                        </Button>
+                                        <Button
+                                            variant="danger"
+                                            size="sm"
+                                            onClick={() => handleDelete(news.id)}
+                                        >
+                                            <i className="bi bi-trash"></i>
+                                        </Button>
+                                    </td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </Table>
+
+                    {adminStore.filteredNews.length === 0 && (
+                        <p className="text-center text-muted py-4">
+                            Новостей не найдено
+                        </p>
+                    )}
+                </Card.Body>
+            </Card>
+        </>
+    );
+});
+
+export default AdminDashboard;
+
+============================================================
+ФАЙЛ: .\frontend\src\components\admin\AdminLayout.jsx
+============================================================
+
+import React from 'react';
+import { Outlet, Link, useNavigate } from 'react-router-dom';
+import { Navbar, Nav, Container, Button } from 'react-bootstrap';
+import { observer } from 'mobx-react-lite';
+import rootStore from '../../stores';
+
+const AdminLayout = observer(() => {
+    const navigate = useNavigate();
+    const { authStore } = rootStore;
+
+    const handleLogout = () => {
+        authStore.logout();
+        navigate('/login');
+    };
+
+    return (
+        <div className="admin-layout">
+            {/* Боковое меню */}
+            <div className="admin-sidebar bg-dark text-white" style={{ width: '250px', minHeight: '100vh' }}>
+                <div className="p-3">
+                    <h5 className="text-center mb-4">Админ-панель</h5>
+                    <Nav className="flex-column">
+                        <Nav.Link as={Link} to="/admin" className="text-white">
+                            📊 Дашборд
+                        </Nav.Link>
+                        <Nav.Link as={Link} to="/admin/news/create" className="text-white">
+                            ➕ Создать новость
+                        </Nav.Link>
+                        <Nav.Link as={Link} to="/" className="text-white mt-5">
+                            ← На сайт
+                        </Nav.Link>
+                    </Nav>
+                </div>
+            </div>
+
+            {/* Основной контент */}
+            <div className="admin-content flex-grow-1">
+                {/* Верхняя панель */}
+                <Navbar bg="light" className="mb-4 px-3">
+                    <Container fluid>
+                        <Navbar.Brand>Управление новостями</Navbar.Brand>
+                        <Navbar.Toggle />
+                        <Navbar.Collapse className="justify-content-end">
+                            <Navbar.Text>
+                                Вы вошли как: <strong>{authStore.user?.username || 'admin'}</strong>
+                            </Navbar.Text>
+                            <Button 
+                                variant="outline-danger" 
+                                size="sm" 
+                                className="ms-3"
+                                onClick={handleLogout}
+                            >
+                                Выйти
+                            </Button>
+                        </Navbar.Collapse>
+                    </Container>
+                </Navbar>
+
+                {/* Контент страницы */}
+                <Container fluid>
+                    <Outlet />
+                </Container>
+            </div>
+        </div>
+    );
+});
+
+export default AdminLayout;
+
+============================================================
+ФАЙЛ: .\frontend\src\components\admin\AdminNewsCreate.jsx
+============================================================
+
+import React, { useState, useEffect } from 'react';
+import { Form, Button, Card, Alert } from 'react-bootstrap';
+import { useNavigate } from 'react-router-dom';
+import { observer } from 'mobx-react-lite';
+import rootStore from '../../stores';
+
+const AdminNewsCreate = observer(() => {
+    const navigate = useNavigate();
+    const { adminStore, authStore } = rootStore;
+
+    useEffect(() => {
+        if (!authStore.isAuthenticated) navigate('/login');
+    }, []);
+
+    const [formData, setFormData] = useState({
+        title: '',
+        content: '',
+        status: 'draft'
+    });
+    const [photos, setPhotos] = useState([]);
+    const [documents, setDocuments] = useState([]);
+    const [previews, setPreviews] = useState([]);
+    const [coverIndex, setCoverIndex] = useState(0); // по умолчанию первое фото
+
+    const handleChange = (e) => {
+        const { name, value } = e.target;
+        setFormData(prev => ({ ...prev, [name]: value }));
+    };
+
+    const handlePhotoChange = (e) => {
+        const files = Array.from(e.target.files);
+        if (photos.length + files.length > 10) {
+            alert(`Можно загрузить не более 10 фотографий. Уже выбрано: ${photos.length}`);
+            return;
+        }
+        setPhotos(prev => [...prev, ...files]);
+        const newPreviews = files.map(f => URL.createObjectURL(f));
+        setPreviews(prev => [...prev, ...newPreviews]);
+    };
+
+    const handleRemovePhoto = (index) => {
+        setPhotos(prev => prev.filter((_, i) => i !== index));
+        setPreviews(prev => {
+            URL.revokeObjectURL(prev[index]);
+            return prev.filter((_, i) => i !== index);
+        });
+        // корректируем coverIndex, если удалили выбранное фото
+        if (coverIndex === index) setCoverIndex(0);
+        else if (coverIndex > index) setCoverIndex(prev => prev - 1);
+    };
+
+    const handleDocumentChange = (e) => {
+        const files = Array.from(e.target.files);
+        if (documents.length + files.length > 2) {
+            alert(`Можно загрузить не более 2 документов. Уже выбрано: ${documents.length}`);
+            return;
+        }
+        setDocuments(prev => [...prev, ...files]);
+    };
+
+    const handleRemoveDocument = (index) => {
+        setDocuments(prev => prev.filter((_, i) => i !== index));
+    };
+
+    const handleSubmit = async (e) => {
+        e.preventDefault();
+        const formDataToSend = new FormData();
+        formDataToSend.append('title', formData.title);
+        formDataToSend.append('content', formData.content);
+        formDataToSend.append('status', formData.status);
+        formDataToSend.append('coverIndex', coverIndex); // передаём индекс выбранной обложки
+
+        photos.forEach(photo => formDataToSend.append('photos', photo));
+        documents.forEach(doc => formDataToSend.append('documents', doc));
+
+        const success = await adminStore.createNews(formDataToSend);
+        if (success) {
+            previews.forEach(p => URL.revokeObjectURL(p));
+            navigate('/admin');
+        }
+    };
+
+    return (
+        <>
+            <Button variant="link" onClick={() => navigate('/admin')} className="mb-3">
+                ← Назад к списку
+            </Button>
+
+            <Card>
+                <Card.Header>
+                    <h4 className="mb-0">Создание новой новости</h4>
+                </Card.Header>
+                <Card.Body>
+                    {adminStore.error && <Alert variant="danger">{adminStore.error}</Alert>}
+
+                    <Form onSubmit={handleSubmit}>
+                        <Form.Group className="mb-3">
+                            <Form.Label>Заголовок *</Form.Label>
+                            <Form.Control
+                                type="text"
+                                name="title"
+                                value={formData.title}
+                                onChange={handleChange}
+                                required
+                                placeholder="Введите заголовок новости"
+                            />
+                        </Form.Group>
+
+                        <Form.Group className="mb-3">
+                            <Form.Label>Текст новости *</Form.Label>
+                            <Form.Control
+                                as="textarea"
+                                name="content"
+                                value={formData.content}
+                                onChange={handleChange}
+                                required
+                                rows={10}
+                                placeholder="Введите текст новости"
+                            />
+                        </Form.Group>
+
+                        <Form.Group className="mb-3">
+                            <Form.Label>Статус</Form.Label>
+                            <Form.Select
+                                name="status"
+                                value={formData.status}
+                                onChange={handleChange}
+                            >
+                                <option value="draft">Черновик</option>
+                                <option value="published">Опубликовать</option>
+                            </Form.Select>
+                        </Form.Group>
+
+                        <Form.Group className="mb-3">
+                            <Form.Label>Фотографии (до 10 шт)</Form.Label>
+                            <Form.Control
+                                type="file"
+                                accept="image/*"
+                                onChange={handlePhotoChange}
+                                multiple
+                            />
+                            <Form.Text className="text-muted">
+                                Максимальный размер файла: 5MB
+                            </Form.Text>
+                            {photos.length > 0 && (
+                                <div className="mt-3">
+                                    <h6>Выбранные фото (укажите обложку):</h6>
+                                    <div className="d-flex flex-wrap gap-3">
+                                        {photos.map((photo, idx) => (
+                                            <div key={idx} className="position-relative" style={{ width: '120px' }}>
+                                                <img
+                                                    src={previews[idx]}
+                                                    alt={`preview-${idx}`}
+                                                    style={{ width: '100%', height: '100px', objectFit: 'cover', borderRadius: '4px' }}
+                                                />
+                                                <Button
+                                                    variant={coverIndex === idx ? 'success' : 'outline-secondary'}
+                                                    size="sm"
+                                                    className="position-absolute top-0 start-0"
+                                                    onClick={() => setCoverIndex(idx)}
+                                                    style={{ borderRadius: '50%', width: '24px', height: '24px', padding: 0 }}
+                                                >
+                                                    {coverIndex === idx ? '✓' : '☆'}
+                                                </Button>
+                                                <Button
+                                                    variant="danger"
+                                                    size="sm"
+                                                    className="position-absolute top-0 end-0"
+                                                    onClick={() => handleRemovePhoto(idx)}
+                                                    style={{ borderRadius: '50%', width: '24px', height: '24px', padding: 0 }}
+                                                >
+                                                    ✕
+                                                </Button>
+                                                <div className="text-truncate small mt-1">{photo.name}</div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+                        </Form.Group>
+
+                        <Form.Group className="mb-3">
+                            <Form.Label>Документы (PDF, Word, до 2 шт)</Form.Label>
+                            <Form.Control
+                                type="file"
+                                accept=".pdf,.doc,.docx"
+                                onChange={handleDocumentChange}
+                                multiple
+                            />
+                            <Form.Text className="text-muted">
+                                Максимальный размер файла: 10MB
+                            </Form.Text>
+                            {documents.length > 0 && (
+                                <div className="mt-2">
+                                    {documents.map((doc, idx) => (
+                                        <div key={idx} className="d-flex align-items-center justify-content-between bg-light p-2 rounded mt-2">
+                                            <span>
+                                                <i className="bi bi-file-text me-2"></i>
+                                                {doc.name}
+                                            </span>
+                                            <Button
+                                                variant="danger"
+                                                size="sm"
+                                                onClick={() => handleRemoveDocument(idx)}
+                                            >
+                                                ✕
+                                            </Button>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </Form.Group>
+
+                        <div className="d-flex gap-2">
+                            <Button
+                                type="submit"
+                                variant="primary"
+                                disabled={adminStore.isLoading}
+                            >
+                                {adminStore.isLoading ? 'Сохранение...' : 'Создать новость'}
+                            </Button>
+                            <Button
+                                variant="secondary"
+                                onClick={() => navigate('/admin')}
+                            >
+                                Отмена
+                            </Button>
+                        </div>
+                    </Form>
+                </Card.Body>
+            </Card>
+        </>
+    );
+});
+
+export default AdminNewsCreate;
+
+============================================================
+ФАЙЛ: .\frontend\src\components\admin\AdminNewsEdit.jsx
+============================================================
+
+import React, { useState, useEffect } from 'react';
+import { Form, Button, Card, Alert, Row, Col } from 'react-bootstrap';
+import { useNavigate, useParams } from 'react-router-dom';
+import { observer } from 'mobx-react-lite';
+import rootStore from '../../stores';
+
+const AdminNewsEdit = observer(() => {
+    const { id } = useParams();
+    const navigate = useNavigate();
+    const { adminStore, newsStore, authStore } = rootStore;
+
+    const [formData, setFormData] = useState({
+        title: '',
+        content: '',
+        status: 'draft'
+    });
+
+    const [existingFiles, setExistingFiles] = useState([]);
+    const [newPhotos, setNewPhotos] = useState([]);
+    const [newDocuments, setNewDocuments] = useState([]);
+    const [newPreviews, setNewPreviews] = useState([]);
+    const [coverIndex, setCoverIndex] = useState(null); // индекс среди новых фото для обложки
+    const [loading, setLoading] = useState(true);
+
+    useEffect(() => {
+        if (!authStore.isAuthenticated) {
+            navigate('/login');
+            return;
+        }
+        loadNews();
+    }, [id]);
+
+    const loadNews = async () => {
+        setLoading(true);
+        await newsStore.fetchNewsById(id);
+        if (newsStore.currentNews) {
+            const news = newsStore.currentNews;
+            setFormData({
+                title: news.title,
+                content: news.content,
+                status: news.status
+            });
+            setExistingFiles(news.files || []);
+        }
+        setLoading(false);
+    };
+
+    const handleChange = (e) => {
+        const { name, value } = e.target;
+        setFormData(prev => ({ ...prev, [name]: value }));
+    };
+
+    const handleNewPhotoChange = (e) => {
+        const files = Array.from(e.target.files);
+        if (newPhotos.length + files.length > 10) {
+            alert(`Можно загрузить не более 10 новых фотографий. Уже выбрано: ${newPhotos.length}`);
+            return;
+        }
+        setNewPhotos(prev => [...prev, ...files]);
+        const newPreviewsArray = files.map(f => URL.createObjectURL(f));
+        setNewPreviews(prev => [...prev, ...newPreviewsArray]);
+    };
+
+    const handleRemoveNewPhoto = (index) => {
+        setNewPhotos(prev => prev.filter((_, i) => i !== index));
+        setNewPreviews(prev => {
+            URL.revokeObjectURL(prev[index]);
+            return prev.filter((_, i) => i !== index);
+        });
+        if (coverIndex === index) setCoverIndex(null);
+        else if (coverIndex > index) setCoverIndex(prev => prev - 1);
+    };
+
+    const handleNewDocumentChange = (e) => {
+        const files = Array.from(e.target.files);
+        if (newDocuments.length + files.length > 2) {
+            alert(`Можно загрузить не более 2 новых документов. Уже выбрано: ${newDocuments.length}`);
+            return;
+        }
+        setNewDocuments(prev => [...prev, ...files]);
+    };
+
+    const handleRemoveNewDocument = (index) => {
+        setNewDocuments(prev => prev.filter((_, i) => i !== index));
+    };
+
+    const handleRemoveExistingFile = async (fileId) => {
+        if (window.confirm('Удалить этот файл?')) {
+            const success = await adminStore.deleteFile(fileId);
+            if (success) {
+                setExistingFiles(prev => prev.filter(f => f.id !== fileId));
+            }
+        }
+    };
+
+    const handleSubmit = async (e) => {
+        e.preventDefault();
+
+        const formDataToSend = new FormData();
+        formDataToSend.append('title', formData.title);
+        formDataToSend.append('content', formData.content);
+        formDataToSend.append('status', formData.status);
+        // Если выбрана обложка среди новых фото, передаём её индекс, иначе null (бэкенд сбросит старые обложки)
+        formDataToSend.append('coverIndex', coverIndex !== null ? coverIndex : '');
+
+        newPhotos.forEach(photo => formDataToSend.append('photos', photo));
+        newDocuments.forEach(doc => formDataToSend.append('documents', doc));
+
+        const success = await adminStore.updateNews(id, formDataToSend);
+        if (success) {
+            newPreviews.forEach(p => URL.revokeObjectURL(p));
+            navigate('/admin');
+        }
+    };
+
+    if (loading) {
+        return (
+            <div className="text-center py-5">
+                <div className="spinner-border text-primary" role="status">
+                    <span className="visually-hidden">Загрузка...</span>
+                </div>
+            </div>
+        );
+    }
+
+    if (!newsStore.currentNews) {
+        return <Alert variant="danger">Новость не найдена</Alert>;
+    }
+
+    // Находим текущую обложку среди существующих файлов
+    const existingCover = existingFiles.find(f => f.file_type === 'photo' && f.is_cover);
+
+    return (
+        <>
+            <Button variant="link" onClick={() => navigate('/admin')} className="mb-3">
+                ← Назад к списку
+            </Button>
+
+            <Card>
+                <Card.Header>
+                    <h4 className="mb-0">Редактирование новости</h4>
+                </Card.Header>
+                <Card.Body>
+                    {adminStore.error && <Alert variant="danger">{adminStore.error}</Alert>}
+
+                    <Form onSubmit={handleSubmit}>
+                        <Form.Group className="mb-3">
+                            <Form.Label>Заголовок *</Form.Label>
+                            <Form.Control
+                                type="text"
+                                name="title"
+                                value={formData.title}
+                                onChange={handleChange}
+                                required
+                            />
+                        </Form.Group>
+
+                        <Form.Group className="mb-3">
+                            <Form.Label>Текст новости *</Form.Label>
+                            <Form.Control
+                                as="textarea"
+                                name="content"
+                                value={formData.content}
+                                onChange={handleChange}
+                                required
+                                rows={10}
+                            />
+                        </Form.Group>
+
+                        <Form.Group className="mb-3">
+                            <Form.Label>Статус</Form.Label>
+                            <Form.Select
+                                name="status"
+                                value={formData.status}
+                                onChange={handleChange}
+                            >
+                                <option value="draft">Черновик</option>
+                                <option value="published">Опубликовано</option>
+                            </Form.Select>
+                        </Form.Group>
+
+                        {/* Существующие файлы */}
+                        {existingFiles.length > 0 && (
+                            <div className="mb-3">
+                                <Form.Label>Текущие файлы</Form.Label>
+                                <div className="border p-3 rounded">
+                                    <Row>
+                                        {existingFiles.map(file => (
+                                            <Col md={6} key={file.id} className="mb-2">
+                                                <div className="d-flex justify-content-between align-items-center bg-light p-2 rounded">
+                                                    <span>
+                                                        {file.file_type === 'photo' ? (
+                                                            <i className="bi bi-image me-2"></i>
+                                                        ) : (
+                                                            <i className="bi bi-file-text me-2"></i>
+                                                        )}
+                                                        {file.filename}
+                                                        {file.is_cover && <Badge bg="success" className="ms-2">обложка</Badge>}
+                                                    </span>
+                                                    <Button
+                                                        variant="danger"
+                                                        size="sm"
+                                                        onClick={() => handleRemoveExistingFile(file.id)}
+                                                    >
+                                                        <i className="bi bi-trash"></i>
+                                                    </Button>
+                                                </div>
+                                            </Col>
+                                        ))}
+                                    </Row>
+                                </div>
+                            </div>
+                        )}
+
+                        {/* Новые фото */}
+                        <Form.Group className="mb-3">
+                            <Form.Label>Добавить новые фотографии (до 10 шт)</Form.Label>
+                            <Form.Control
+                                type="file"
+                                accept="image/*"
+                                onChange={handleNewPhotoChange}
+                                multiple
+                            />
+                            {newPhotos.length > 0 && (
+                                <div className="mt-3">
+                                    <h6>Новые фото (выберите обложку из новых):</h6>
+                                    <div className="d-flex flex-wrap gap-3">
+                                        {newPhotos.map((photo, idx) => (
+                                            <div key={idx} className="position-relative" style={{ width: '120px' }}>
+                                                <img
+                                                    src={newPreviews[idx]}
+                                                    alt={`new-${idx}`}
+                                                    style={{ width: '100%', height: '100px', objectFit: 'cover', borderRadius: '4px' }}
+                                                />
+                                                <Button
+                                                    variant={coverIndex === idx ? 'success' : 'outline-secondary'}
+                                                    size="sm"
+                                                    className="position-absolute top-0 start-0"
+                                                    onClick={() => setCoverIndex(idx)}
+                                                    style={{ borderRadius: '50%', width: '24px', height: '24px', padding: 0 }}
+                                                >
+                                                    {coverIndex === idx ? '✓' : '☆'}
+                                                </Button>
+                                                <Button
+                                                    variant="danger"
+                                                    size="sm"
+                                                    className="position-absolute top-0 end-0"
+                                                    onClick={() => handleRemoveNewPhoto(idx)}
+                                                    style={{ borderRadius: '50%', width: '24px', height: '24px', padding: 0 }}
+                                                >
+                                                    ✕
+                                                </Button>
+                                                <div className="text-truncate small mt-1">{photo.name}</div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+                        </Form.Group>
+
+                        {/* Новые документы */}
+                        <Form.Group className="mb-3">
+                            <Form.Label>Добавить новые документы</Form.Label>
+                            <Form.Control
+                                type="file"
+                                accept=".pdf,.doc,.docx"
+                                onChange={handleNewDocumentChange}
+                                multiple
+                            />
+                            {newDocuments.map((doc, idx) => (
+                                <div key={idx} className="d-flex align-items-center justify-content-between bg-light p-2 rounded mt-2">
+                                    <span><i className="bi bi-file-text me-2"></i>{doc.name}</span>
+                                    <Button variant="danger" size="sm" onClick={() => handleRemoveNewDocument(idx)}>✕</Button>
+                                </div>
+                            ))}
+                        </Form.Group>
+
+                        <div className="d-flex gap-2">
+                            <Button type="submit" variant="primary" disabled={adminStore.isLoading}>
+                                {adminStore.isLoading ? 'Сохранение...' : 'Сохранить изменения'}
+                            </Button>
+                            <Button variant="secondary" onClick={() => navigate('/admin')}>
+                                Отмена
+                            </Button>
+                        </div>
+                    </Form>
+                </Card.Body>
+            </Card>
+        </>
+    );
+});
+
+export default AdminNewsEdit;
+
+============================================================
+ФАЙЛ: .\frontend\src\components\admin\LoginPage.jsx
+============================================================
+
+import React, { useState } from 'react';
+import { Container, Row, Col, Card, Form, Button, Alert } from 'react-bootstrap';
+import { useNavigate } from 'react-router-dom';
+import { observer } from 'mobx-react-lite';
+import rootStore from '../../stores';
+
+const LoginPage = observer(() => {
+    const navigate = useNavigate();
+    const { authStore } = rootStore;
+    
+    const [formData, setFormData] = useState({
+        username: '',
+        password: '',
+        rememberMe: false
+    });
+
+    const handleChange = (e) => {
+        const { name, value, type, checked } = e.target;
+        setFormData(prev => ({
+            ...prev,
+            [name]: type === 'checkbox' ? checked : value
+        }));
+    };
+
+    const handleSubmit = async (e) => {
+        e.preventDefault();
+        
+        const success = await authStore.login(
+            formData.username,
+            formData.password,
+            formData.rememberMe
+        );
+
+        if (success) {
+            navigate('/admin');
+        }
+    };
+
+    return (
+        <Container className="d-flex align-items-center justify-content-center" style={{ minHeight: '100vh' }}>
+            <Row className="w-100">
+                <Col md={6} lg={4} className="mx-auto">
+                    <Card className="shadow-lg border-0">
+                        <Card.Body className="p-5">
+                            <div className="text-center mb-4">
+                                <h2 className="h4">Вход в админ-панель</h2>
+                                <p className="text-muted small">Только для администратора</p>
+                            </div>
+
+                            {authStore.error && (
+                                <Alert variant="danger" className="py-2">
+                                    {authStore.error}
+                                </Alert>
+                            )}
+
+                            <Form onSubmit={handleSubmit}>
+                                <Form.Group className="mb-3">
+                                    <Form.Label>Имя пользователя</Form.Label>
+                                    <Form.Control
+                                        type="text"
+                                        name="username"
+                                        value={formData.username}
+                                        onChange={handleChange}
+                                        placeholder="Введите admin"
+                                        required
+                                    />
+                                </Form.Group>
+
+                                <Form.Group className="mb-3">
+                                    <Form.Label>Пароль</Form.Label>
+                                    <Form.Control
+                                        type="password"
+                                        name="password"
+                                        value={formData.password}
+                                        onChange={handleChange}
+                                        placeholder="Введите admin123"
+                                        required
+                                    />
+                                </Form.Group>
+
+                                <Form.Group className="mb-4">
+                                    <Form.Check
+                                        type="checkbox"
+                                        name="rememberMe"
+                                        label="Запомнить меня"
+                                        checked={formData.rememberMe}
+                                        onChange={handleChange}
+                                    />
+                                </Form.Group>
+
+                                <Button
+                                    type="submit"
+                                    variant="primary"
+                                    className="w-100 py-2"
+                                    disabled={authStore.isLoading}
+                                >
+                                    {authStore.isLoading ? (
+                                        <>
+                                            <span className="spinner-border spinner-border-sm me-2" />
+                                            Вход...
+                                        </>
+                                    ) : 'Войти'}
+                                </Button>
+                            </Form>
+
+                            <div className="text-center mt-3">
+                                <Button 
+                                    variant="link" 
+                                    size="sm" 
+                                    onClick={() => navigate('/')}
+                                >
+                                    ← Вернуться на сайт
+                                </Button>
+                            </div>
+
+                            <hr className="my-4" />
+
+                            <div className="text-muted small text-center">
+                                <p className="mb-1">Демо-доступ:</p>
+                                <p className="mb-0">Логин: admin</p>
+                                <p className="mb-0">Пароль: admin123</p>
+                            </div>
+                        </Card.Body>
+                    </Card>
+                </Col>
+            </Row>
+        </Container>
+    );
+});
+
+export default LoginPage;
+
+============================================================
+ФАЙЛ: .\frontend\src\components\common\ImageSlider.jsx
+============================================================
+
+import React, { useState } from 'react';
+import { Carousel } from 'react-bootstrap';
+
+const ImageSlider = ({ images }) => {
+    const [index, setIndex] = useState(0);
+
+    const handleSelect = (selectedIndex) => {
+        setIndex(selectedIndex);
+    };
+
+    const getImageUrl = (filepath) => {
+        if (!filepath) return null;
+        return `http://localhost:5000/${filepath}`;
+    };
+
+    if (!images || images.length === 0) {
+        return (
+            <div className="bg-light d-flex align-items-center justify-content-center" style={{ height: '300px' }}>
+                <p className="text-muted">Нет фотографий</p>
+            </div>
+        );
+    }
+
+    return (
+        <Carousel activeIndex={index} onSelect={handleSelect}>
+            {images.map((image, idx) => (
+                <Carousel.Item key={idx}>
+                    <div style={{ height: '400px', background: '#f8f9fa', display: 'flex', justifyContent: 'center', alignItems: 'center' }}>
+                        <img
+                            className="d-block"
+                            src={getImageUrl(image.filepath)}
+                            alt={`Фото ${idx + 1}`}
+                            style={{ maxHeight: '100%', maxWidth: '100%', objectFit: 'contain' }}
+                        />
+                    </div>
+                </Carousel.Item>
+            ))}
+        </Carousel>
+    );
+};
+
+export default ImageSlider;
+
+============================================================
+ФАЙЛ: .\frontend\src\components\layout\Footer.jsx
+============================================================
+
+import React from 'react';
+import { Container, Row, Col } from 'react-bootstrap';
+
+const Footer = () => {
+    return (
+        <footer className="bg-dark text-light mt-5 py-4">
+            <Container>
+                <Row>
+                    <Col md={4}>
+                        <h5>О школе</h5>
+                        <p>Муниципальное бюджетное общеобразовательное учреждение "Средняя школа №1"</p>
+                    </Col>
+                    <Col md={4}>
+                        <h5>Контакты</h5>
+                        <p>Email: school@example.com<br />
+                        Тел: +7 (123) 456-78-90<br />
+                        Адрес: г. Москва, ул. Школьная, д. 1</p>
+                    </Col>
+                    <Col md={4}>
+                        <h5>Режим работы</h5>
+                        <p>Пн-Пт: 8:00 - 18:00<br />
+                        Сб: 9:00 - 15:00<br />
+                        Вс: выходной</p>
+                    </Col>
+                </Row>
+                <Row className="mt-3">
+                    <Col className="text-center">
+                        <p className="mb-0">&copy; 2024 Школьный портал. Все права защищены.</p>
+                    </Col>
+                </Row>
+            </Container>
+        </footer>
+    );
+};
+
+export default Footer;
+
+============================================================
+ФАЙЛ: .\frontend\src\components\layout\Layout.jsx
+============================================================
+
+import React from 'react';
+import { Container } from 'react-bootstrap';
+import Navbar from './Navbar';
+import Footer from './Footer';
+
+const Layout = ({ children }) => {
+    return (
+        <div className="d-flex flex-column min-vh-100">
+            <Navbar />
+            <main className="flex-grow-1">
+                <Container className="py-4">
+                    {children}
+                </Container>
+            </main>
+            <Footer />
+        </div>
+    );
+};
+
+export default Layout;
+
+============================================================
+ФАЙЛ: .\frontend\src\components\layout\Navbar.jsx
+============================================================
+
+import React from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { Container, Nav, Navbar as BootstrapNavbar, Button } from 'react-bootstrap';
+import { observer } from 'mobx-react-lite';
+import rootStore from '../../stores';
+
+const Navbar = observer(() => {
+    const navigate = useNavigate();
+    const { authStore } = rootStore;
+
+    const handleLogout = () => {
+        authStore.logout();
+        navigate('/');
+    };
+
+    return (
+        <BootstrapNavbar bg="dark" variant="dark" expand="lg" sticky="top">
+            <Container>
+                <BootstrapNavbar.Brand as={Link} to="/">
+                    Школьный портал
+                </BootstrapNavbar.Brand>
+                <BootstrapNavbar.Toggle aria-controls="basic-navbar-nav" />
+                <BootstrapNavbar.Collapse id="basic-navbar-nav">
+                    <Nav className="me-auto">
+                        <Nav.Link as={Link} to="/">Главная</Nav.Link>
+                        <Nav.Link as={Link} to="/about">О школе</Nav.Link>
+                        <Nav.Link as={Link} to="/teachers">Педагоги</Nav.Link>
+                        <Nav.Link as={Link} to="/news">Новости</Nav.Link>
+                        <Nav.Link as={Link} to="/contacts">Контакты</Nav.Link>
+                    </Nav>
+                    <Nav>
+                        {authStore.isAuthenticated ? (
+                            <>
+                                <Nav.Link as={Link} to="/admin">
+                                    Админ-панель
+                                </Nav.Link>
+                                <Button 
+                                    variant="outline-light" 
+                                    size="sm" 
+                                    onClick={handleLogout}
+                                >
+                                    Выйти
+                                </Button>
+                            </>
+                        ) : (
+                            <Nav.Link as={Link} to="/login">
+                                Вход для администратора
+                            </Nav.Link>
+                        )}
+                    </Nav>
+                </BootstrapNavbar.Collapse>
+            </Container>
+        </BootstrapNavbar>
+    );
+});
+
+export default Navbar;
+
+============================================================
+ФАЙЛ: .\frontend\src\components\public\AboutPage.jsx
+============================================================
+
+import React from 'react';
+import { Container, Row, Col, Card } from 'react-bootstrap';
+
+const AboutPage = () => {
+    const schoolInfo = {
+        name: "МБОУ 'Средняя школа №1'",
+        founded: 1965,
+        students: 850,
+        teachers: 45,
+        classes: 32,
+        motto: "Знания - сила, творчество - успех!",
+        description: "Наша школа - это пространство возможностей, где каждый ученик может раскрыть свой потенциал. Мы создаем комфортную образовательную среду, сочетающую традиции и инновации.",
+        history: "Школа открыта в 1965 году. За годы работы выпустила более 5000 учеников, 98 из которых окончили школу с золотой медалью. С 2010 года школа является экспериментальной площадкой по внедрению цифровых технологий.",
+        features: [
+            "Профильное обучение в 10-11 классах",
+            "Углубленное изучение математики и английского языка",
+            "Современные лаборатории и компьютерные классы",
+            "Спортивные секции и творческие кружки",
+            "Психологическая поддержка учеников"
+        ]
+    };
+
+    return (
+        <>
+            <section className="mb-5">
+                <h1 className="text-center mb-4">{schoolInfo.name}</h1>
+                <p className="lead text-center mb-5">{schoolInfo.motto}</p>
+                
+                <Row className="mb-5">
+                    <Col md={6}>
+                        <div className="bg-secondary bg-opacity-10 d-flex align-items-center justify-content-center rounded-3" 
+                             style={{ height: '400px' }}>
+                            <span className="text-secondary">Изображение школы</span>
+                        </div>
+                    </Col>
+                    <Col md={6}>
+                        <h2>О школе</h2>
+                        <p>{schoolInfo.description}</p>
+                        <p>{schoolInfo.history}</p>
+                    </Col>
+                </Row>
+
+                <Row className="mb-5">
+                    <Col md={3}>
+                        <Card className="text-center p-3 h-100">
+                            <i className="bi bi-calendar fs-1 mb-3"></i>
+                            <h3>{schoolInfo.founded}</h3>
+                            <p>Год основания</p>
+                        </Card>
+                    </Col>
+                    <Col md={3}>
+                        <Card className="text-center p-3 h-100">
+                            <i className="bi bi-people fs-1 mb-3"></i>
+                            <h3>{schoolInfo.students}</h3>
+                            <p>Учеников</p>
+                        </Card>
+                    </Col>
+                    <Col md={3}>
+                        <Card className="text-center p-3 h-100">
+                            <i className="bi bi-person-badge fs-1 mb-3"></i>
+                            <h3>{schoolInfo.teachers}</h3>
+                            <p>Учителей</p>
+                        </Card>
+                    </Col>
+                    <Col md={3}>
+                        <Card className="text-center p-3 h-100">
+                            <i className="bi bi-door-open fs-1 mb-3"></i>
+                            <h3>{schoolInfo.classes}</h3>
+                            <p>Классов</p>
+                        </Card>
+                    </Col>
+                </Row>
+
+                <Row>
+                    <Col>
+                        <h2 className="mb-4">Наши преимущества</h2>
+                        <ul className="list-group">
+                            {schoolInfo.features.map((feature, index) => (
+                                <li key={index} className="list-group-item">
+                                    <i className="bi bi-check-circle-fill text-primary me-2"></i>
+                                    {feature}
+                                </li>
+                            ))}
+                        </ul>
+                    </Col>
+                </Row>
+            </section>
+        </>
+    );
+};
+
+export default AboutPage;
+
+============================================================
+ФАЙЛ: .\frontend\src\components\public\ContactsPage.jsx
+============================================================
+
+import React, { useEffect } from 'react';
+import { Container, Row, Col, Card, ListGroup } from 'react-bootstrap';
+
+const ContactsPage = () => {
+    // Моковые контактные данные
+    const contacts = {
+        address: "г. Москва, ул. Школьная, д. 1",
+        phone: "+7 (495) 123-45-67",
+        email: "school1@edu.mos.ru",
+        workHours: "Пн-Пт: 8:00 - 18:00\nСб: 9:00 - 15:00\nВс: выходной",
+        reception: "Кабинет директора: +7 (495) 123-45-68",
+        zavuch: "Кабинет завуча: +7 (495) 123-45-69"
+    };
+
+    useEffect(() => {
+        // Загружаем скрипт Яндекс Карт
+        const script = document.createElement('script');
+        script.src = 'https://api-maps.yandex.ru/2.1/?apikey=ваш_ключ_api&lang=ru_RU';
+        script.async = true;
+        document.body.appendChild(script);
+
+        script.onload = () => {
+            // Инициализируем карту после загрузки скрипта
+            if (window.ymaps) {
+                window.ymaps.ready(initMap);
+            }
+        };
+
+        function initMap() {
+            const map = new window.ymaps.Map('map', {
+                center: [55.76, 37.64], // Координаты центра Москвы
+                zoom: 15
+            });
+
+            const placemark = new window.ymaps.Placemark([55.76, 37.64], {
+                hintContent: 'Наша школа',
+                balloonContent: contacts.address
+            });
+
+            map.geoObjects.add(placemark);
+        }
+
+        return () => {
+            document.body.removeChild(script);
+        };
+    }, []);
+
+    return (
+        <>
+            <h1 className="text-center mb-5">Контакты</h1>
+
+            <Row className="mb-5">
+                <Col md={6}>
+                    <Card className="h-100">
+                        <Card.Body>
+                            <Card.Title className="mb-4">Как нас найти</Card.Title>
+                            <ListGroup variant="flush">
+                                <ListGroup.Item>
+                                    <strong>📍 Адрес:</strong> {contacts.address}
+                                </ListGroup.Item>
+                                <ListGroup.Item>
+                                    <strong>📞 Телефон:</strong> {contacts.phone}
+                                </ListGroup.Item>
+                                <ListGroup.Item>
+                                    <strong>✉️ Email:</strong> {contacts.email}
+                                </ListGroup.Item>
+                                <ListGroup.Item>
+                                    <strong>🕒 Режим работы:</strong><br />
+                                    {contacts.workHours.split('\n').map((line, i) => (
+                                        <span key={i}>{line}<br /></span>
+                                    ))}
+                                </ListGroup.Item>
+                                <ListGroup.Item>
+                                    <strong>🏢 Приемная:</strong> {contacts.reception}
+                                </ListGroup.Item>
+                                <ListGroup.Item>
+                                    <strong>📚 Завуч:</strong> {contacts.zavuch}
+                                </ListGroup.Item>
+                            </ListGroup>
+                        </Card.Body>
+                    </Card>
+                </Col>
+
+                <Col md={6}>
+                    <Card className="h-100">
+                        <Card.Body>
+                            <Card.Title className="mb-4">Схема проезда</Card.Title>
+                            <div 
+                                id="map" 
+                                style={{ width: '100%', height: '400px' }}
+                                className="rounded-3"
+                            ></div>
+                            <p className="mt-3 text-muted small">
+                                * Для работы карты необходимо получить API ключ Яндекс.Карт
+                            </p>
+                        </Card.Body>
+                    </Card>
+                </Col>
+            </Row>
+
+            <Row>
+                <Col>
+                    <Card className="bg-light">
+                        <Card.Body>
+                            <Card.Title>Как добраться</Card.Title>
+                            <Row>
+                                <Col md={4}>
+                                    <h6>🚇 На метро:</h6>
+                                    <p>Станция "Школьная" (выход №3), далее автобус 123 до остановки "Школа"</p>
+                                </Col>
+                                <Col md={4}>
+                                    <h6>🚌 На автобусе:</h6>
+                                    <p>Автобусы № 10, 25, 45 до остановки "Улица Школьная"</p>
+                                </Col>
+                                <Col md={4}>
+                                    <h6>🚗 На машине:</h6>
+                                    <p>По Школьному шоссе, поворот на улицу Образования. Есть парковка</p>
+                                </Col>
+                            </Row>
+                        </Card.Body>
+                    </Card>
+                </Col>
+            </Row>
+        </>
+    );
+};
+
+export default ContactsPage;  
+
+============================================================
+ФАЙЛ: .\frontend\src\components\public\HomePage.jsx
+============================================================
+
+import React from 'react';
+import { Container, Row, Col, Card, Button } from 'react-bootstrap';
+import { Link } from 'react-router-dom';
+import { observer } from 'mobx-react-lite';
+import rootStore from '../../stores';
+
+const HomePage = observer(() => {
+    const { newsStore } = rootStore;
+    
+    React.useEffect(() => {
+        newsStore.fetchPublishedNews();
+    }, []);
+
+    const zavuchInfo = {
+        name: "Елена Петровна Смирнова",
+        position: "Заместитель директора по учебно-воспитательной работе",
+        experience: "25 лет педагогического стажа",
+        education: "Высшее, МПГУ, 1998",
+        quote: "Образование - это не подготовка к жизни, это сама жизнь"
+    };
+
+    const getImageUrl = (filepath) => {
+        if (!filepath) return null;
+        return `http://localhost:5000/${filepath}`;
+    };
+
+    return (
+        <>
+            <section className="bg-light py-5 rounded-3 mb-5">
+                <Container>
+                    <Row className="align-items-center">
+                        <Col md={4} className="text-center mb-4 mb-md-0">
+                            <div className="bg-primary bg-opacity-10 rounded-circle d-inline-flex align-items-center justify-content-center" 
+                                 style={{ width: '250px', height: '250px' }}>
+                                <svg width="120" height="120" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                                    <path d="M12 12C14.21 12 16 10.21 16 8C16 5.79 14.21 4 12 4C9.79 4 8 5.79 8 8C8 10.21 9.79 12 12 12ZM12 14C9.33 14 4 15.34 4 18V20H20V18C20 15.34 14.67 14 12 14Z" fill="#0d6efd"/>
+                                </svg>
+                            </div>
+                        </Col>
+                        <Col md={8}>
+                            <h1 className="display-4 mb-3">{zavuchInfo.name}</h1>
+                            <h4 className="text-primary mb-3">{zavuchInfo.position}</h4>
+                            <p className="lead mb-3">{zavuchInfo.quote}</p>
+                            <p><strong>Образование:</strong> {zavuchInfo.education}</p>
+                            <p><strong>Стаж:</strong> {zavuchInfo.experience}</p>
+                            <Button as={Link} to="/contacts" variant="outline-primary">
+                                Связаться
+                            </Button>
+                        </Col>
+                    </Row>
+                </Container>
+            </section>
+
+            <section className="mb-5">
+                <h2 className="text-center mb-4">Последние новости</h2>
+                <Row>
+                    {newsStore.news.slice(0, 3).map(news => {
+                        // Ищем обложку, если нет – первое фото
+                        const coverPhoto = news.files?.find(f => f.file_type === 'photo' && f.is_cover) || 
+                                          news.files?.find(f => f.file_type === 'photo');
+                        return (
+                            <Col md={4} key={news.id} className="mb-4">
+                                <Card className="h-100 shadow-sm hover-effect">
+                                    {coverPhoto && (
+                                        <div style={{ height: '200px', backgroundColor: '#f8f9fa', display: 'flex', justifyContent: 'center', alignItems: 'center' }}>
+                                            <Card.Img 
+                                                variant="top" 
+                                                src={getImageUrl(coverPhoto.filepath)}
+                                                style={{ maxHeight: '100%', maxWidth: '100%', objectFit: 'contain' }}
+                                            />
+                                        </div>
+                                    )}
+                                    <Card.Body>
+                                        <Card.Title>{news.title}</Card.Title>
+                                        <Card.Text className="text-muted small">
+                                            {new Date(news.created_at).toLocaleDateString()}
+                                        </Card.Text>
+                                        <Card.Text>
+                                            {news.content.substring(0, 100)}...
+                                        </Card.Text>
+                                        <Button 
+                                            as={Link} 
+                                            to={`/news/${news.id}`} 
+                                            variant="primary"
+                                        >
+                                            Читать далее
+                                        </Button>
+                                    </Card.Body>
+                                </Card>
+                            </Col>
+                        );
+                    })}
+                </Row>
+                <div className="text-center mt-3">
+                    <Button as={Link} to="/news" variant="outline-primary">
+                        Все новости
+                    </Button>
+                </div>
+            </section>
+
+            <section className="bg-primary text-white py-5 rounded-3">
+                <Container>
+                    <h2 className="text-center mb-4">Быстрые ссылки</h2>
+                    <Row>
+                        <Col md={3} className="text-center mb-3">
+                            <div className="p-3">
+                                <i className="bi bi-building fs-1 mb-3 d-block"></i>
+                                <h5>О школе</h5>
+                                <Button variant="light" size="sm" as={Link} to="/about">
+                                    Подробнее
+                                </Button>
+                            </div>
+                        </Col>
+                        <Col md={3} className="text-center mb-3">
+                            <div className="p-3">
+                                <i className="bi bi-people fs-1 mb-3 d-block"></i>
+                                <h5>Педагоги</h5>
+                                <Button variant="light" size="sm" as={Link} to="/teachers">
+                                    Состав
+                                </Button>
+                            </div>
+                        </Col>
+                        <Col md={3} className="text-center mb-3">
+                            <div className="p-3">
+                                <i className="bi bi-newspaper fs-1 mb-3 d-block"></i>
+                                <h5>Новости</h5>
+                                <Button variant="light" size="sm" as={Link} to="/news">
+                                    Читать
+                                </Button>
+                            </div>
+                        </Col>
+                        <Col md={3} className="text-center mb-3">
+                            <div className="p-3">
+                                <i className="bi bi-envelope fs-1 mb-3 d-block"></i>
+                                <h5>Контакты</h5>
+                                <Button variant="light" size="sm" as={Link} to="/contacts">
+                                    Найти нас
+                                </Button>
+                            </div>
+                        </Col>
+                    </Row>
+                </Container>
+            </section>
+        </>
+    );
+});
+
+export default HomePage;
+
+============================================================
+ФАЙЛ: .\frontend\src\components\public\NewsDetailPage.jsx
+============================================================
+
+import React, { useEffect } from 'react';
+import { Container, Row, Col, Card, Button, ListGroup } from 'react-bootstrap';
+import { Link, useParams } from 'react-router-dom';
+import { observer } from 'mobx-react-lite';
+import rootStore from '../../stores';
+import ImageSlider from '../common/ImageSlider';
+
+const NewsDetailPage = observer(() => {
+    const { id } = useParams();
+    const { newsStore } = rootStore;
+
+    useEffect(() => {
+        newsStore.fetchNewsById(id);
+        return () => {
+            newsStore.clearCurrentNews();
+        };
+    }, [id]);
+
+    const formatDate = (dateString) => {
+        return new Date(dateString).toLocaleDateString('ru-RU', {
+            day: 'numeric',
+            month: 'long',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit'
+        });
+    };
+
+    const handleDownload = (file) => {
+        window.open(`http://localhost:5000/${file.filepath}`, '_blank');
+    };
+
+    if (newsStore.isLoading) {
+        return (
+            <Container className="text-center py-5">
+                <div className="spinner-border text-primary" role="status">
+                    <span className="visually-hidden">Загрузка...</span>
+                </div>
+            </Container>
+        );
+    }
+
+    if (!newsStore.currentNews) {
+        return (
+            <Container className="text-center py-5">
+                <h3>Новость не найдена</h3>
+                <Button as={Link} to="/news" variant="primary" className="mt-3">
+                    Вернуться к новостям
+                </Button>
+            </Container>
+        );
+    }
+
+    const news = newsStore.currentNews;
+    const photos = news.files?.filter(f => f.file_type === 'photo') || [];
+    const documents = news.files?.filter(f => f.file_type === 'document') || [];
+
+    return (
+        <>
+            <Button as={Link} to="/news" variant="outline-primary" className="mb-4">
+                ← Назад к новостям
+            </Button>
+
+            <Card className="shadow-sm">
+                <Card.Header className="bg-white py-3">
+                    <Row>
+                        <Col>
+                            <h1 className="h3 mb-2">{news.title}</h1>
+                            <div className="text-muted">
+                                <small>
+                                    Опубликовано: {formatDate(news.created_at)}
+                                    {news.updated_at !== news.created_at && 
+                                        ` (обновлено: ${formatDate(news.updated_at)})`
+                                    }
+                                </small>
+                            </div>
+                        </Col>
+                        <Col xs="auto">
+                            <span className={`badge ${news.status === 'published' ? 'bg-success' : 'bg-warning'}`}>
+                                {news.status === 'published' ? 'Опубликовано' : 'Черновик'}
+                            </span>
+                        </Col>
+                    </Row>
+                </Card.Header>
+
+                <Card.Body>
+                    {/* Текст новости сверху */}
+                    <div className="news-content mb-4">
+                        {news.content.split('\n').map((paragraph, idx) => (
+                            <p key={idx}>{paragraph}</p>
+                        ))}
+                    </div>
+
+                    {/* Галерея под текстом */}
+                    {photos.length > 0 && (
+                        <div className="mb-4">
+                            <ImageSlider images={photos} />
+                        </div>
+                    )}
+
+                    {/* Документы внизу */}
+                    {documents.length > 0 && (
+                        <div className="mt-4">
+                            <h5>Прикрепленные документы:</h5>
+                            <ListGroup>
+                                {documents.map((doc, idx) => (
+                                    <ListGroup.Item
+                                        key={idx}
+                                        action
+                                        onClick={() => handleDownload(doc)}
+                                        className="d-flex justify-content-between align-items-center"
+                                    >
+                                        <span>
+                                            <i className="bi bi-file-text me-2"></i>
+                                            {doc.filename}
+                                        </span>
+                                        <small className="text-muted">
+                                            {doc.mimetype.includes('pdf') ? 'PDF' : 'Word'}
+                                        </small>
+                                    </ListGroup.Item>
+                                ))}
+                            </ListGroup>
+                        </div>
+                    )}
+                </Card.Body>
+            </Card>
+
+            <section className="mt-5">
+                <h4 className="mb-4">Последние новости</h4>
+                <Row>
+                    {newsStore.news
+                        .filter(n => n.id !== news.id)
+                        .slice(0, 3)
+                        .map(similarNews => (
+                            <Col md={4} key={similarNews.id}>
+                                <Card className="h-100 shadow-sm">
+                                    <Card.Body>
+                                        <Card.Title>
+                                            <Link to={`/news/${similarNews.id}`} className="text-decoration-none">
+                                                {similarNews.title.substring(0, 50)}...
+                                            </Link>
+                                        </Card.Title>
+                                        <Card.Text className="text-muted small">
+                                            {new Date(similarNews.created_at).toLocaleDateString()}
+                                        </Card.Text>
+                                    </Card.Body>
+                                </Card>
+                            </Col>
+                        ))
+                    }
+                </Row>
+            </section>
+        </>
+    );
+});
+
+export default NewsDetailPage;
+
+============================================================
+ФАЙЛ: .\frontend\src\components\public\NewsPage.jsx
+============================================================
+
+import React, { useEffect, useState } from 'react';
+import { Container, Row, Col, Card, Button, Form } from 'react-bootstrap';
+import { Link } from 'react-router-dom';
+import { observer } from 'mobx-react-lite';
+import rootStore from '../../stores';
+
+const NewsPage = observer(() => {
+    const { newsStore } = rootStore;
+    const [searchTerm, setSearchTerm] = useState('');
+    const [filteredNews, setFilteredNews] = useState([]);
+
+    useEffect(() => {
+        newsStore.fetchPublishedNews();
+    }, []);
+
+    useEffect(() => {
+        if (searchTerm) {
+            const filtered = newsStore.news.filter(news => 
+                news.title.toLowerCase().includes(searchTerm.toLowerCase()) ||
+                news.content.toLowerCase().includes(searchTerm.toLowerCase())
+            );
+            setFilteredNews(filtered);
+        } else {
+            setFilteredNews(newsStore.news);
+        }
+    }, [searchTerm, newsStore.news]);
+
+    const formatDate = (dateString) => {
+        return new Date(dateString).toLocaleDateString('ru-RU', {
+            day: 'numeric',
+            month: 'long',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit'
+        });
+    };
+
+    const getImageUrl = (filepath) => {
+        if (!filepath) return null;
+        return `http://localhost:5000/${filepath}`;
+    };
+
+    if (newsStore.isLoading) {
+        return (
+            <Container className="text-center py-5">
+                <div className="spinner-border text-primary" role="status">
+                    <span className="visually-hidden">Загрузка...</span>
+                </div>
+            </Container>
+        );
+    }
+
+    return (
+        <>
+            <h1 className="text-center mb-5">Новости школы</h1>
+
+            <Row className="mb-4">
+                <Col md={6} className="mx-auto">
+                    <Form.Group>
+                        <Form.Control
+                            type="text"
+                            placeholder="Поиск новостей..."
+                            value={searchTerm}
+                            onChange={(e) => setSearchTerm(e.target.value)}
+                        />
+                    </Form.Group>
+                </Col>
+            </Row>
+
+            <Row>
+                {filteredNews.length > 0 ? (
+                    filteredNews.map(news => {
+                        const coverPhoto = news.files?.find(f => f.file_type === 'photo' && f.is_cover) || 
+                                          news.files?.find(f => f.file_type === 'photo');
+                        const documents = news.files?.filter(f => f.file_type === 'document') || [];
+
+                        return (
+                            <Col md={12} key={news.id} className="mb-4">
+                                <Card className="shadow-sm hover-effect">
+                                    <Row className="g-0">
+                                        {coverPhoto && (
+                                            <Col md={4}>
+                                                <div style={{ height: '250px', backgroundColor: '#f8f9fa', display: 'flex', justifyContent: 'center', alignItems: 'center' }}>
+                                                    <Card.Img 
+                                                        src={getImageUrl(coverPhoto.filepath)}
+                                                        alt={news.title}
+                                                        style={{ 
+                                                            maxHeight: '100%', 
+                                                            maxWidth: '100%', 
+                                                            objectFit: 'contain',
+                                                            borderTopRightRadius: 0,
+                                                            borderBottomRightRadius: 0
+                                                        }}
+                                                    />
+                                                </div>
+                                            </Col>
+                                        )}
+                                        <Col md={coverPhoto ? 8 : 12}>
+                                            <Card.Body className="h-100 d-flex flex-column">
+                                                <div className="d-flex justify-content-between align-items-start mb-2">
+                                                    <Card.Title as={Link} to={`/news/${news.id}`} className="h4 text-decoration-none">
+                                                        {news.title}
+                                                    </Card.Title>
+                                                    <small className="text-muted">
+                                                        {formatDate(news.created_at)}
+                                                    </small>
+                                                </div>
+                                                
+                                                <Card.Text className="flex-grow-1">
+                                                    {news.content.substring(0, 300)}...
+                                                </Card.Text>
+
+                                                {documents.length > 0 && (
+                                                    <div className="mb-3">
+                                                        <small className="text-muted">
+                                                            Документы: {documents.length}
+                                                        </small>
+                                                    </div>
+                                                )}
+
+                                                <Button 
+                                                    as={Link} 
+                                                    to={`/news/${news.id}`} 
+                                                    variant="primary"
+                                                    className="align-self-start"
+                                                >
+                                                    Читать полностью
+                                                </Button>
+                                            </Card.Body>
+                                        </Col>
+                                    </Row>
+                                </Card>
+                            </Col>
+                        );
+                    })
+                ) : (
+                    <Col>
+                        <p className="text-center text-muted py-5">
+                            {searchTerm ? 'Новости не найдены' : 'Новостей пока нет'}
+                        </p>
+                    </Col>
+                )}
+            </Row>
+        </>
+    );
+});
+
+export default NewsPage;
+
+============================================================
+ФАЙЛ: .\frontend\src\components\public\TeachersPage.jsx
+============================================================
+
+import React from 'react';
+import { Container, Row, Col, Card } from 'react-bootstrap';
+
+const TeachersPage = () => {
+    const teachers = [
+        {
+            name: "Александр Иванович Петров",
+            position: "Директор школы",
+            subject: "Учитель физики высшей категории",
+            experience: "30 лет",
+            education: "МГУ, физический факультет"
+        },
+        {
+            name: "Елена Петровна Смирнова",
+            position: "Завуч по УВР",
+            subject: "Учитель русского языка и литературы",
+            experience: "25 лет",
+            education: "МПГУ, филологический факультет"
+        },
+        {
+            name: "Мария Сергеевна Иванова",
+            position: "Завуч по ВР",
+            subject: "Учитель истории и обществознания",
+            experience: "20 лет",
+            education: "МГУ, исторический факультет"
+        },
+        {
+            name: "Дмитрий Николаевич Сидоров",
+            position: "Учитель математики",
+            subject: "Высшая категория",
+            experience: "15 лет",
+            education: "МФТИ, факультет математики"
+        },
+        {
+            name: "Анна Владимировна Козлова",
+            position: "Учитель английского языка",
+            subject: "Первая категория",
+            experience: "12 лет",
+            education: "МГЛУ, факультет иностранных языков"
+        },
+        {
+            name: "Сергей Павлович Морозов",
+            position: "Учитель информатики",
+            subject: "Молодой специалист",
+            experience: "5 лет",
+            education: "МИРЭА, факультет информатики"
+        }
+    ];
+
+    return (
+        <>
+            <h1 className="text-center mb-5">Педагогический состав</h1>
+            
+            <Row>
+                {teachers.map((teacher, index) => (
+                    <Col md={4} key={index} className="mb-4">
+                        <Card className="h-100 shadow-sm text-center">
+                            <div className="bg-primary bg-opacity-10 d-flex align-items-center justify-content-center" 
+                                 style={{ height: '250px' }}>
+                                <svg width="100" height="100" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                                    <path d="M12 12C14.21 12 16 10.21 16 8C16 5.79 14.21 4 12 4C9.79 4 8 5.79 8 8C8 10.21 9.79 12 12 12ZM12 14C9.33 14 4 15.34 4 18V20H20V18C20 15.34 14.67 14 12 14Z" fill="#0d6efd"/>
+                                </svg>
+                            </div>
+                            <Card.Body>
+                                <Card.Title>{teacher.name}</Card.Title>
+                                <Card.Subtitle className="mb-2 text-primary">
+                                    {teacher.position}
+                                </Card.Subtitle>
+                                <Card.Text>
+                                    <strong>Предмет:</strong> {teacher.subject}<br />
+                                    <strong>Образование:</strong> {teacher.education}<br />
+                                    <strong>Стаж:</strong> {teacher.experience}
+                                </Card.Text>
+                            </Card.Body>
+                        </Card>
+                    </Col>
+                ))}
+            </Row>
+
+            <section className="bg-light p-4 rounded-3 mt-4">
+                <h3>Наши достижения</h3>
+                <p>Коллектив школы гордится своими педагогами. За последние 5 лет:</p>
+                <ul>
+                    <li>3 учителя получили звание "Заслуженный учитель РФ"</li>
+                    <li>12 педагогов стали победителями профессиональных конкурсов</li>
+                    <li>25 учителей повысили квалификацию в ведущих вузах страны</li>
+                    <li>Ежегодно наши учителя публикуют научные статьи и методические разработки</li>
+                </ul>
+            </section>
+        </>
+    );
+};
+
+export default TeachersPage;
+
+============================================================
+ФАЙЛ: .\frontend\src\services\api.js
+============================================================
+
+import axios from 'axios';
+
+const API_URL = 'http://localhost:5000/api';
+
+const api = axios.create({
+    baseURL: API_URL,
+    headers: {
+        'Content-Type': 'application/json' // по умолчанию JSON
+    }
+});
+
+api.interceptors.request.use(
+    (config) => {
+        const token = localStorage.getItem('token');
+        if (token) {
+            config.headers.Authorization = `Bearer ${token}`;
+        }
+        // Не добавляем Content-Type для FormData, браузер сам выставит с boundary
+        if (config.data instanceof FormData) {
+            delete config.headers['Content-Type'];
+        }
+        console.log('Request:', config.method, config.url, config.headers);
+        return config;
+    },
+    (error) => Promise.reject(error)
+);
+
+api.interceptors.response.use(
+    (response) => response,
+    async (error) => {
+        const originalRequest = error.config;
+        if (error.response?.status === 401 && !originalRequest._retry) {
+            originalRequest._retry = true;
+            try {
+                const refreshToken = localStorage.getItem('refreshToken');
+                if (refreshToken) {
+                    const response = await axios.post(`${API_URL}/auth/refresh`, { refreshToken });
+                    if (response.data.token) {
+                        localStorage.setItem('token', response.data.token);
+                        originalRequest.headers.Authorization = `Bearer ${response.data.token}`;
+                        return api(originalRequest);
+                    }
+                }
+            } catch (refreshError) {
+                console.error('Refresh token failed', refreshError);
+                localStorage.removeItem('token');
+                localStorage.removeItem('refreshToken');
+                window.location.href = '/login';
+            }
+        }
+        return Promise.reject(error);
+    }
+);
+
+export default api;
+
+============================================================
+ФАЙЛ: .\frontend\src\stores\AdminStore.js
+============================================================
+
+import { makeAutoObservable, runInAction } from 'mobx';
+import api from '../services/api';
+
+class AdminStore {
+    news = [];
+    currentNews = null;
+    isLoading = false;
+    error = null;
+    filter = 'all';
+
+    constructor() {
+        makeAutoObservable(this);
+    }
+
+    get filteredNews() {
+        if (this.filter === 'all') return this.news;
+        return this.news.filter(item => item.status === this.filter);
+    }
+
+    setFilter(filter) {
+        this.filter = filter;
+    }
+
+    async fetchAllNews() {
+        this.isLoading = true;
+        try {
+            const response = await api.get('/news/admin/all');
+            runInAction(() => {
+                this.news = response.data;
+                this.error = null;
+            });
+        } catch (error) {
+            runInAction(() => {
+                this.error = 'Ошибка при загрузке новостей';
+            });
+        } finally {
+            runInAction(() => {
+                this.isLoading = false;
+            });
+        }
+    }
+
+    async createNews(formData) {
+        this.isLoading = true;
+        try {
+            const response = await api.post('/news/admin/create', formData); // без заголовков
+            runInAction(() => {
+                this.news.unshift(response.data);
+                this.error = null;
+            });
+            return true;
+        } catch (error) {
+            runInAction(() => {
+                this.error = error.response?.data?.message || 'Ошибка при создании новости';
+            });
+            return false;
+        } finally {
+            runInAction(() => {
+                this.isLoading = false;
+            });
+        }
+    }
+
+    async updateNews(id, formData) {
+        this.isLoading = true;
+        try {
+            const response = await api.put(`/news/admin/update/${id}`, formData);
+            runInAction(() => {
+                const index = this.news.findIndex(item => item.id === id);
+                if (index !== -1) {
+                    this.news[index] = response.data;
+                }
+                this.error = null;
+            });
+            return true;
+        } catch (error) {
+            runInAction(() => {
+                this.error = error.response?.data?.message || 'Ошибка при обновлении новости';
+            });
+            return false;
+        } finally {
+            runInAction(() => {
+                this.isLoading = false;
+            });
+        }
+    }
+
+    async deleteNews(id) {
+        if (!window.confirm('Вы уверены, что хотите удалить эту новость?')) return false;
+        this.isLoading = true;
+        try {
+            await api.delete(`/news/admin/delete/${id}`);
+            runInAction(() => {
+                this.news = this.news.filter(item => item.id !== id);
+                this.error = null;
+            });
+            return true;
+        } catch (error) {
+            runInAction(() => {
+                this.error = 'Ошибка при удалении новости';
+            });
+            return false;
+        } finally {
+            runInAction(() => {
+                this.isLoading = false;
+            });
+        }
+    }
+
+    async deleteFile(fileId) {
+        try {
+            await api.delete(`/news/admin/file/${fileId}`);
+            return true;
+        } catch (error) {
+            this.error = 'Ошибка при удалении файла';
+            return false;
+        }
+    }
+
+    setCurrentNews(news) {
+        this.currentNews = news;
+    }
+
+    clearCurrentNews() {
+        this.currentNews = null;
+    }
+}
+
+export default new AdminStore();
+
+============================================================
+ФАЙЛ: .\frontend\src\stores\AuthStore.js
+============================================================
+
+import { makeAutoObservable } from 'mobx';
+import api from '../services/api';
+
+class AuthStore {
+    user = null;
+    token = localStorage.getItem('token');
+    refreshToken = localStorage.getItem('refreshToken');
+    isLoading = false;
+    error = null;
+
+    constructor() {
+        makeAutoObservable(this);
+    }
+
+    get isAuthenticated() {
+        return !!this.token;
+    }
+
+    async login(username, password, rememberMe) {
+        this.isLoading = true;
+        this.error = null;
+
+        try {
+            const response = await api.post('/auth/login', {
+                username,
+                password,
+                rememberMe
+            });
+
+            const { token, refreshToken, user } = response.data;
+
+            this.token = token;
+            this.refreshToken = refreshToken;
+            this.user = user;
+
+            localStorage.setItem('token', token);
+            if (refreshToken) {
+                localStorage.setItem('refreshToken', refreshToken);
+            }
+
+            return true;
+        } catch (error) {
+            this.error = error.response?.data?.message || 'Ошибка входа';
+            return false;
+        } finally {
+            this.isLoading = false;
+        }
+    }
+
+    logout() {
+        this.user = null;
+        this.token = null;
+        this.refreshToken = null;
+        localStorage.removeItem('token');
+        localStorage.removeItem('refreshToken');
+    }
+}
+
+export default new AuthStore();
+
+============================================================
+ФАЙЛ: .\frontend\src\stores\index.js
+============================================================
+
+import AuthStore from './AuthStore';
+import NewsStore from './NewsStore';
+import AdminStore from './AdminStore';
+
+class RootStore {
+    constructor() {
+        this.authStore = AuthStore;
+        this.newsStore = NewsStore;
+        this.adminStore = AdminStore;
+    }
+}
+
+const rootStore = new RootStore();
+export default rootStore;
+
+============================================================
+ФАЙЛ: .\frontend\src\stores\NewsStore.js
+============================================================
+
+import { makeAutoObservable, runInAction } from 'mobx';
+import api from '../services/api';
+
+class NewsStore {
+    news = [];
+    currentNews = null;
+    isLoading = false;
+    error = null;
+
+    constructor() {
+        makeAutoObservable(this);
+    }
+
+    async fetchPublishedNews() {
+        this.isLoading = true;
+        try {
+            const response = await api.get('/news/published');
+            runInAction(() => {
+                this.news = response.data;
+                this.error = null;
+            });
+        } catch (error) {
+            runInAction(() => {
+                this.error = 'Ошибка при загрузке новостей';
+            });
+        } finally {
+            runInAction(() => {
+                this.isLoading = false;
+            });
+        }
+    }
+
+    async fetchNewsById(id) {
+        this.isLoading = true;
+        try {
+            const response = await api.get(`/news/${id}`);
+            runInAction(() => {
+                this.currentNews = response.data;
+                this.error = null;
+            });
+        } catch (error) {
+            runInAction(() => {
+                this.error = 'Ошибка при загрузке новости';
+            });
+        } finally {
+            runInAction(() => {
+                this.isLoading = false;
+            });
+        }
+    }
+
+    clearCurrentNews() {
+        this.currentNews = null;
+    }
+}
+
+export default new NewsStore();

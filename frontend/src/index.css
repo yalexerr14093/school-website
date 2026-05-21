@@ -1,0 +1,168 @@
+/* Дизайн-токены: единая точка для темы и отступов */
+:root {
+  --color-primary: #0d6efd;
+  --color-primary-rgb: 13, 110, 253;
+  --color-secondary: #6c757d;
+  --color-success: #198754;
+  --color-body: #212529;
+  --color-body-muted: #495057;
+  --color-surface: #ffffff;
+  --color-surface-muted: #f8f9fa;
+  --color-border: #dee2e6;
+
+  --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial,
+    'Noto Sans', 'Liberation Sans', sans-serif;
+  --font-line-height: 1.6;
+  --radius-lg: 0.75rem;
+  --shadow-card: 0 0.125rem 0.5rem rgba(0, 0, 0, 0.08);
+
+  --admin-sidebar-width: 250px;
+  --focus-ring-width: 3px;
+  --focus-ring-offset: 2px;
+
+  /* Совместимость со старыми именами в разметке */
+  --primary-color: var(--color-primary);
+  --secondary-color: var(--color-secondary);
+  --success-color: var(--color-success);
+  --light-bg: var(--color-surface-muted);
+  --dark-bg: #212529;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+body {
+  font-family: var(--font-sans);
+  line-height: var(--font-line-height);
+  color: var(--color-body);
+  background-color: var(--color-surface);
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  text-decoration: none;
+  color: var(--color-primary);
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+/* Видимый фокус для клавиатуры (не дублируем клик мышью) */
+:focus:not(:focus-visible) {
+  outline: none;
+}
+
+:focus-visible {
+  outline: var(--focus-ring-width) solid var(--color-primary);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: auto;
+  z-index: 1080;
+  padding: 0.75rem 1rem;
+  background: var(--color-body);
+  color: #fff;
+  font-weight: 600;
+  border-radius: var(--radius-lg);
+}
+
+.skip-link:focus {
+  left: 0.75rem;
+  top: 0.75rem;
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+
+.container {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 0 15px;
+}
+
+/* Админка */
+.admin-layout {
+  display: flex;
+  min-height: 100vh;
+}
+
+.admin-sidebar {
+  flex: 0 0 var(--admin-sidebar-width);
+  width: var(--admin-sidebar-width);
+  background: var(--dark-bg);
+  color: #fff;
+  padding: 1.25rem;
+}
+
+.admin-content {
+  flex: 1;
+  min-width: 0;
+  background: var(--light-bg);
+  padding: 1.25rem;
+}
+
+/* Карточки / интерактив */
+.hover-effect {
+  transition: box-shadow 0.2s ease, transform 0.2s ease;
+}
+
+.hover-effect:hover {
+  box-shadow: var(--shadow-card);
+  transform: translateY(-1px);
+}
+
+/* Главная: герой-аватар */
+.hero-avatar-ring {
+  width: min(250px, 70vw);
+  height: min(250px, 70vw);
+  max-width: 250px;
+  max-height: 250px;
+}
+
+/* Карточка новости: фиксированная высота превью изображения */
+.news-card-thumb {
+  height: 200px;
+  background-color: var(--color-surface-muted);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+/* Слайдер */
+.slider-frame {
+  height: 400px;
+  background: var(--color-surface-muted);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+.slider-frame--compact {
+  height: 300px;
+}
